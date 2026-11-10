@@ -173,6 +173,9 @@ impl<T: Role> Metadata<T> {
     /// from distinct keys drawn from `role_keys`, where the key material is
     /// looked up in `keys` by declared key ID.
     ///
+    /// Keys are counted by public key material, not key ID, because key IDs are
+    /// opaque (see [`crate::key`]) and one key may be listed under several.
+    ///
     /// `role_name` is only used for error messages.
     pub fn verify_threshold(
         &self,
@@ -189,7 +192,7 @@ impl<T: Role> Metadata<T> {
             )));
         }
         let authorized: BTreeSet<&String> = role_keys.keyids.iter().collect();
-        let mut good: BTreeSet<&str> = BTreeSet::new();
+        let mut good: BTreeSet<Vec<u8>> = BTreeSet::new();
         let mut seen: BTreeSet<&str> = BTreeSet::new();
 
         for sig in &self.signatures {
@@ -222,9 +225,12 @@ impl<T: Role> Metadata<T> {
                 }
             };
 
-            match key.verify(&self.canonical_signed, &SignatureBytes::new(raw)) {
-                Ok(_) => {
-                    good.insert(sig.keyid.as_str());
+            let verified = key
+                .verify(&self.canonical_signed, &SignatureBytes::new(raw))
+                .and_then(|()| key.verification_key());
+            match verified {
+                Ok(public_key) => {
+                    good.insert(public_key.as_bytes().to_vec());
                 }
                 Err(e) => {
                     tracing::debug!(key_id = %sig.keyid, error = %e, "signature verification failed");
