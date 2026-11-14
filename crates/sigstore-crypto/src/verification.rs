@@ -181,9 +181,9 @@ pub(crate) fn validate_ed25519_signature(signature: &[u8]) -> Result<()> {
         .decompress()
         .is_some_and(|point| point.is_small_order())
     {
-        return Err(Error::Verification(
-            "Ed25519 signature R is a small-order point".into(),
-        ));
+        return Err(Error::SignatureInvalid {
+            scheme: SigningScheme::Ed25519,
+        });
     }
     Ok(())
 }
@@ -201,9 +201,15 @@ pub(crate) fn verify_ed25519ph_prehashed(
     prehash: &[u8],
     signature: &[u8],
 ) -> Result<()> {
-    let err = || Error::Verification("ED25519_PH signature invalid".into());
+    let err = || Error::SignatureInvalid {
+        scheme: SigningScheme::Ed25519Ph,
+    };
     let pubkey: [u8; 32] = pubkey_bytes.try_into().map_err(|_| err())?;
-    let prehash: [u8; 64] = prehash.try_into().map_err(|_| err())?;
+    let prehash: [u8; 64] = prehash.try_into().map_err(|_| Error::DigestLength {
+        scheme: SigningScheme::Ed25519Ph,
+        expected: 64,
+        actual: prehash.len(),
+    })?;
     if signature.len() != 64 {
         return Err(err());
     }
@@ -215,13 +221,8 @@ pub(crate) fn verify_ed25519ph_prehashed(
         return Err(err());
     }
     let r_point = CompressedEdwardsY(r_bytes).decompress().ok_or_else(err)?;
-    if r_point.compress().to_bytes() != r_bytes {
+    if r_point.compress().to_bytes() != r_bytes || r_point.is_small_order() {
         return Err(err());
-    }
-    if r_point.is_small_order() {
-        return Err(Error::Verification(
-            "Ed25519 signature R is a small-order point".into(),
-        ));
     }
     let s = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)).ok_or_else(err)?;
 
@@ -326,8 +327,8 @@ impl VerificationKey {
     }
 
     fn verify_inner(&self, data: &[u8], signature: &[u8]) -> Result<()> {
-        validate_raw_public_key(self.scheme, &self.bytes).map_err(|_| {
-            Error::Verification(format!("{} signature invalid", self.scheme.name()))
+        validate_raw_public_key(self.scheme, &self.bytes).map_err(|_| Error::SignatureInvalid {
+            scheme: self.scheme,
         })?;
         if self.scheme == SigningScheme::Ed25519 {
             validate_ed25519_signature(signature)?;
@@ -357,15 +358,15 @@ impl VerificationKey {
         };
 
         if digest.len() != expected_len {
-            return Err(Error::Verification(format!(
-                "Failed to import digest: len={}, algo_expected_len={}",
-                digest.len(),
-                expected_len
-            )));
+            return Err(Error::DigestLength {
+                scheme: self.scheme,
+                expected: expected_len,
+                actual: digest.len(),
+            });
         }
 
-        validate_raw_public_key(self.scheme, &self.bytes).map_err(|_| {
-            Error::Verification(format!("{} signature invalid", self.scheme.name()))
+        validate_raw_public_key(self.scheme, &self.bytes).map_err(|_| Error::SignatureInvalid {
+            scheme: self.scheme,
         })?;
         if self.scheme == SigningScheme::Ed25519Ph {
             return verify_ed25519ph_prehashed(&self.bytes, digest, signature.as_bytes());
@@ -976,11 +977,15 @@ mod tests {
 
                 assert!(matches!(
                     vk.verify(msg, &sig),
-                    Err(Error::Verification(message)) if message == "ED25519 signature invalid"
+                    Err(Error::SignatureInvalid {
+                        scheme: SigningScheme::Ed25519
+                    })
                 ));
                 assert!(matches!(
                     verify_signature(&spki, msg, &sig, SigningScheme::Ed25519),
-                    Err(Error::Verification(message)) if message == "ED25519 signature invalid"
+                    Err(Error::SignatureInvalid {
+                        scheme: SigningScheme::Ed25519
+                    })
                 ));
                 assert!(crate::webpki::ED25519
                     .verify_signature(vk.as_bytes(), msg, sig.as_bytes())
@@ -1013,7 +1018,9 @@ mod tests {
             let vk = VerificationKey::from_spki(&spki_der(ID_ED25519, None, &public_key)).unwrap();
             assert!(matches!(
                 vk.verify(data, &sig),
-                Err(Error::Verification(message)) if message == "Ed25519 signature R is a small-order point"
+                Err(Error::SignatureInvalid {
+                    scheme: SigningScheme::Ed25519
+                })
             ));
             assert!(crate::webpki::ED25519
                 .verify_signature(&public_key, data, sig.as_bytes())
@@ -1132,7 +1139,9 @@ mod tests {
                 VerificationKey::from_spki_with_scheme(&spki, SigningScheme::Ed25519Ph).unwrap();
             assert!(matches!(
                 vk.verify_prehashed(&prehash, &sig),
-                Err(Error::Verification(message)) if message == "Ed25519 signature R is a small-order point"
+                Err(Error::SignatureInvalid {
+                    scheme: SigningScheme::Ed25519Ph
+                })
             ));
         }
 
