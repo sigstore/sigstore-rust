@@ -2267,3 +2267,30 @@ fn test_checkpoint_rejects_rekor_v2_log_without_base_url() {
         ) if message.contains("trusted root has no valid base URL")
     ));
 }
+
+// ==== Typed transparency log errors ====
+
+/// A log whose only key starts after the entry was integrated reports which
+/// log and which time, so callers can tell "missing key" from "bad evidence".
+#[test]
+fn log_key_not_valid_at_integrated_time_is_typed() {
+    let bundle = Bundle::from_json(V03_BUNDLE_DSSE).unwrap();
+    let digest = extract_artifact_digest(&bundle).unwrap();
+    let mut json: serde_json::Value =
+        serde_json::from_str(SIGSTORE_PRODUCTION_TRUSTED_ROOT).unwrap();
+    for log in json["tlogs"].as_array_mut().unwrap() {
+        log["publicKey"]["validFor"] = serde_json::json!({"start": "2030-01-01T00:00:00Z"});
+    }
+    let root = TrustedRoot::from_json(&json.to_string()).unwrap();
+
+    let err = verify(digest, &bundle, &VerificationPolicy::any_identity(), &root).unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            sigstore_verify::Error::TransparencyLog(
+                sigstore_verify::TransparencyLogError::LogKeyNotValidAt { time, .. }
+            ) if time.as_second() == 1738060096
+        ),
+        "unexpected error: {err:?}"
+    );
+}
