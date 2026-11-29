@@ -62,6 +62,12 @@ let policy = VerificationPolicy::new(
 verifier.verify(artifact_bytes, &bundle, &policy)?;
 ```
 
+To require checkpoints from the entry's own log, call
+`.require_checkpoint_log_binding()` on `VerificationPolicy` or
+`PublicKeyVerificationPolicy`. This is off by default. Rekor v2 also checks
+the checkpoint origin against the log's base URL host; Rekor v1 binds only
+the signing key.
+
 ### Signing an Artifact
 
 ```rust
