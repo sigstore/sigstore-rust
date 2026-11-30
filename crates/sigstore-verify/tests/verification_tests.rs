@@ -1993,41 +1993,27 @@ fn test_certificate_checked_against_every_verified_timestamp() {
 }
 
 #[test]
-fn test_checkpoint_log_binding_defaults_off_and_can_be_required() {
-    assert!(!VerificationPolicy::any_identity().requires_checkpoint_log_binding());
-    assert!(VerificationPolicy::any_identity()
-        .require_checkpoint_log_binding()
-        .requires_checkpoint_log_binding());
-    let key = sigstore_types::DerPublicKey::new(vec![]);
-    assert!(!PublicKeyVerificationPolicy::new(key.clone()).requires_checkpoint_log_binding());
-    assert!(PublicKeyVerificationPolicy::new(key)
-        .require_checkpoint_log_binding()
-        .requires_checkpoint_log_binding());
-}
-
-#[test]
-fn test_checkpoint_log_binding_accepts_checkpoints_from_the_entry_log() {
+fn test_checkpoint_accepts_checkpoints_from_the_entry_log() {
     // Rekor v2: the checkpoint is signed by the entry's log and carries its
     // origin.
     let bundle = Bundle::from_json(CONDA_ATTESTATION_REKOR2_BUNDLE).unwrap();
     let artifact = CONDA_PACKAGE;
-    let policy = VerificationPolicy::any_identity().require_checkpoint_log_binding();
+    let policy = VerificationPolicy::any_identity();
     verify(artifact, &bundle, &policy, &staging_root()).unwrap();
 
     // Rekor v1: the checkpoint is signed by the entry's log key.
     let bundle = Bundle::from_json(COSIGN_V3_BLOB_BUNDLE).unwrap();
     let artifact = include_bytes!("../test_data/bundles/cosign-v3-blob.txt");
-    let policy = VerificationPolicy::any_identity()
-        .require_issuer("https://github.com/login/oauth")
-        .require_checkpoint_log_binding();
+    let policy =
+        VerificationPolicy::any_identity().require_issuer("https://github.com/login/oauth");
     verify(artifact, &bundle, &policy, &production_root()).unwrap();
 }
 
 #[test]
-fn test_checkpoint_log_binding_rejects_a_checkpoint_from_another_trusted_log() {
+fn test_checkpoint_rejects_a_checkpoint_from_another_trusted_log() {
     // Point a real Rekor v2 entry at a different log in the same trusted
     // root. The log ID is not covered by the inclusion proof or checkpoint,
-    // so without the binding the entry still verifies.
+    // so checkpoint verification must check the entry's log explicitly.
     let mut bundle_json: serde_json::Value =
         serde_json::from_str(CONDA_ATTESTATION_REKOR2_BUNDLE).unwrap();
     let entry = &mut bundle_json["verificationMaterial"]["tlogEntries"][0];
@@ -2040,11 +2026,8 @@ fn test_checkpoint_log_binding_rejects_a_checkpoint_from_another_trusted_log() {
     let bundle = Bundle::from_json(&bundle_json.to_string()).unwrap();
     let artifact = CONDA_PACKAGE;
 
-    let default_policy = VerificationPolicy::any_identity();
-    verify(artifact, &bundle, &default_policy, &staging_root()).unwrap();
-
-    let binding_policy = default_policy.require_checkpoint_log_binding();
-    let err = verify(artifact, &bundle, &binding_policy, &staging_root()).unwrap_err();
+    let policy = VerificationPolicy::any_identity();
+    let err = verify(artifact, &bundle, &policy, &staging_root()).unwrap_err();
     assert!(
         matches!(
             &err,
@@ -2057,29 +2040,52 @@ fn test_checkpoint_log_binding_rejects_a_checkpoint_from_another_trusted_log() {
 }
 
 #[test]
-fn test_public_key_checkpoint_log_binding_rejects_an_unknown_log() {
+fn test_public_key_checkpoint_rejects_an_unknown_log() {
     let mut bundle = Bundle::from_json(MANAGED_KEY_P384_BUNDLE).unwrap();
     let key = sigstore_types::DerPublicKey::from_pem(MANAGED_KEY_P384_PUBLIC_KEY).unwrap();
     let policy = PublicKeyVerificationPolicy::new(key);
     let root = production_root();
     let verifier = Verifier::new(&root).unwrap();
-    let binding = policy.clone().require_checkpoint_log_binding();
     verifier
-        .verify(MANAGED_KEY_P384_ARTIFACT, &bundle, &binding)
+        .verify(MANAGED_KEY_P384_ARTIFACT, &bundle, &policy)
         .unwrap();
 
     bundle.verification_material.tlog_entries[0].log_id.key_id =
         sigstore_types::LogKeyId::new(vec![0; 32]);
-    verifier
-        .verify(MANAGED_KEY_P384_ARTIFACT, &bundle, &policy)
-        .unwrap();
     let err = verifier
-        .verify(MANAGED_KEY_P384_ARTIFACT, &bundle, &binding)
+        .verify(MANAGED_KEY_P384_ARTIFACT, &bundle, &policy)
         .unwrap_err();
     assert!(matches!(
         err,
         sigstore_verify::Error::TransparencyLog(
             sigstore_verify::TransparencyLogError::UnknownLog { .. }
         )
+    ));
+}
+
+#[test]
+fn test_checkpoint_rejects_rekor_v2_log_without_base_url() {
+    let bundle = Bundle::from_json(CONDA_ATTESTATION_REKOR2_BUNDLE).unwrap();
+    let entry = &bundle.verification_material.tlog_entries[0];
+    let mut root = staging_root();
+    let log = root
+        .tlogs
+        .iter_mut()
+        .find(|log| log.log_id.key_id == entry.log_id.key_id)
+        .unwrap();
+    log.base_url.clear();
+
+    let err = verify(
+        CONDA_PACKAGE,
+        &bundle,
+        &VerificationPolicy::any_identity(),
+        &root,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        sigstore_verify::Error::TransparencyLog(
+            sigstore_verify::TransparencyLogError::Checkpoint(message)
+        ) if message.contains("trusted root has no valid base URL")
     ));
 }

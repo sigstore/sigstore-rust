@@ -47,7 +47,6 @@ pub enum CertificatePolicy {
 pub struct PublicKeyVerificationPolicy {
     public_key: sigstore_types::DerPublicKey,
     verify_tlog: bool,
-    checkpoint_log_binding: bool,
 }
 
 impl PublicKeyVerificationPolicy {
@@ -57,7 +56,6 @@ impl PublicKeyVerificationPolicy {
         Self {
             public_key,
             verify_tlog: true,
-            checkpoint_log_binding: false,
         }
     }
 
@@ -78,21 +76,6 @@ impl PublicKeyVerificationPolicy {
     /// Whether transparency log inclusion is verified.
     pub fn verifies_tlog(&self) -> bool {
         self.verify_tlog
-    }
-
-    /// Require each checkpoint to be signed by the entry's own log.
-    ///
-    /// See [`VerificationPolicy::require_checkpoint_log_binding`] for origin
-    /// requirements and the Rekor v1 limitation.
-    pub fn require_checkpoint_log_binding(mut self) -> Self {
-        self.checkpoint_log_binding = true;
-        self
-    }
-
-    /// Whether checkpoints must be signed by the entry's own log; see
-    /// [`Self::require_checkpoint_log_binding`].
-    pub fn requires_checkpoint_log_binding(&self) -> bool {
-        self.checkpoint_log_binding
     }
 }
 
@@ -254,7 +237,6 @@ pub struct VerificationPolicy {
     issuer: Option<String>,
     verify_tlog: bool,
     certificate: CertificatePolicy,
-    checkpoint_log_binding: bool,
 }
 
 impl VerificationPolicy {
@@ -278,7 +260,6 @@ impl VerificationPolicy {
             issuer: None,
             verify_tlog: true,
             certificate: CertificatePolicy::Verify { verify_sct: true },
-            checkpoint_log_binding: false,
         }
     }
 
@@ -362,38 +343,6 @@ impl VerificationPolicy {
     /// How the signing certificate (and its SCT) is verified.
     pub fn certificate(&self) -> &CertificatePolicy {
         &self.certificate
-    }
-
-    /// Require each checkpoint to be signed by the entry's own log.
-    ///
-    /// By default a checkpoint is accepted when any Rekor key in the trusted
-    /// root signed it, so an entry naming one log can be shown included under
-    /// a checkpoint from another trusted log. With this option, the
-    /// checkpoint must carry a valid signature from the key whose log ID is
-    /// the entry's log ID. For Rekor v2 its origin and the log's signature-line
-    /// name must equal the host of that log's base URL in the trusted root.
-    /// Other signature lines, such as witness cosignatures, are still ignored.
-    ///
-    /// For Rekor v1 entries only the signing key is bound, not the
-    /// checkpoint origin. A Rekor v1 origin includes a tree ID that the
-    /// trusted root does not record, so there is no expected origin to compare
-    /// against.
-    ///
-    /// For Rekor v2 entries, a trusted log whose base URL is not an absolute
-    /// `http(s)` URL with a host (and no user info) has no expected origin,
-    /// and its entries fail verification when this option is set.
-    ///
-    /// This only affects inclusion proof verification, so it has no effect
-    /// when transparency log verification is skipped.
-    pub fn require_checkpoint_log_binding(mut self) -> Self {
-        self.checkpoint_log_binding = true;
-        self
-    }
-
-    /// Whether checkpoints must be signed by the entry's own log; see
-    /// [`Self::require_checkpoint_log_binding`].
-    pub fn requires_checkpoint_log_binding(&self) -> bool {
-        self.checkpoint_log_binding
     }
 }
 
@@ -602,6 +551,13 @@ impl Verifier {
     ///   against the public key it holds.
     ///
     /// A bundle of the other kind is rejected.
+    ///
+    /// Checkpoints must be signed by the entry's own trusted log key. For
+    /// Rekor v2, the checkpoint origin and the log's signature-line name must
+    /// equal the host of that log's base URL in the trusted root. A missing or
+    /// invalid base URL fails verification: it must be an absolute HTTP(S)
+    /// URL with a host and no user info. Rekor v1 binds only the key because
+    /// the trusted root does not record the tree ID in its checkpoint origin.
     ///
     /// # Example
     ///
@@ -844,7 +800,7 @@ impl Verifier {
             let integrated_time = crate::verify_impl::tlog::verify_tlog_entries(
                 bundle,
                 &self.rekor_keys,
-                policy.checkpoint_log_binding.then_some(&self.rekor_logs),
+                &self.rekor_logs,
                 cert_info.not_before,
                 cert_info.not_after,
             )?;
@@ -912,7 +868,7 @@ impl Verifier {
                 crate::verify_impl::tlog::verify_entry_inclusion(
                     entry,
                     &self.rekor_keys,
-                    policy.checkpoint_log_binding.then_some(&self.rekor_logs),
+                    &self.rekor_logs,
                 )?;
 
                 let is_rekor_v1 = matches!(

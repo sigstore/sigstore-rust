@@ -18,8 +18,8 @@ use std::collections::HashMap;
 /// [`verify_entry_inclusion`]):
 /// - the Merkle inclusion proof of the entry's canonicalized body against
 ///   the proof's root hash (if an inclusion proof is present),
-/// - the checkpoint signature with the Rekor keys from the trusted root,
-///   and that the checkpoint's root hash matches the proof's root hash,
+/// - the checkpoint signature with the entry's own trusted log key,
+///   and for Rekor v1 that its root hash matches the proof's root hash,
 /// - the inclusion promise (SET), if present.
 ///
 /// It also validates the entry's integrated time against the certificate
@@ -28,14 +28,13 @@ use std::collections::HashMap;
 /// # Arguments
 /// * `bundle` - The bundle containing transparency log entries
 /// * `rekor_keys` - Trusted root for cryptographic verification
-/// * `checkpoint_binding` - If set, each checkpoint must also be signed by
-///   the entry's own log (see [`RekorLogs`])
+/// * `logs` - Trusted log origins (see [`RekorLogs`])
 /// * `not_before` - Certificate validity start time (Unix timestamp)
 /// * `not_after` - Certificate validity end time (Unix timestamp)
 pub fn verify_tlog_entries(
     bundle: &Bundle,
     rekor_keys: &Keyring,
-    checkpoint_binding: Option<&RekorLogs>,
+    logs: &RekorLogs,
     not_before: jiff::Timestamp,
     not_after: jiff::Timestamp,
 ) -> Result<Option<jiff::Timestamp>> {
@@ -43,7 +42,7 @@ pub fn verify_tlog_entries(
 
     for entry in &bundle.verification_material.tlog_entries {
         // Verify Merkle inclusion proof, checkpoint signature and SET
-        verify_entry_inclusion(entry, rekor_keys, checkpoint_binding)?;
+        verify_entry_inclusion(entry, rekor_keys, logs)?;
 
         // Only a Rekor v1 SET authenticates integratedTime. An inclusion proof
         // authenticates the body, not this separate timestamp field.
@@ -112,36 +111,22 @@ pub(crate) fn validate_integrated_time_not_in_future(
 /// - If an inclusion proof is present:
 ///   - verifies the Merkle inclusion proof, i.e. that the leaf hash of the
 ///     entry's canonicalized body hashes up to the authenticated root, and
-///   - verifies the checkpoint signature against a Rekor key from the trusted
-///     root (see [`verify_checkpoint`]). Rekor v1 additionally requires its
+///   - verifies the checkpoint signature against the entry's own trusted log
+///     key (see [`verify_checkpoint`]). Rekor v1 additionally requires its
 ///     duplicated proof root to match the checkpoint root.
 /// - If an inclusion promise (SET) is present, verifies it against the
 ///   Rekor key for the entry's log ID (see [`verify_set`]).
 ///
 /// Time-related checks (integrated time vs. certificate validity) are not
 /// performed here; see [`verify_tlog_entries`].
-///
-/// With `checkpoint_binding`, the checkpoint must be signed by the entry's
-/// own log rather than by any trusted Rekor key (see
-/// [`verify_checkpoint_from_entry_log`]).
 pub fn verify_entry_inclusion(
     entry: &TransparencyLogEntry,
     rekor_keys: &Keyring,
-    checkpoint_binding: Option<&RekorLogs>,
+    logs: &RekorLogs,
 ) -> Result<()> {
     if let Some(ref inclusion_proof) = entry.inclusion_proof {
         verify_merkle_inclusion(entry, inclusion_proof)?;
-        match checkpoint_binding {
-            None => verify_checkpoint(
-                inclusion_proof.checkpoint.envelope(),
-                inclusion_proof,
-                is_rekor_v2(entry),
-                rekor_keys,
-            )?,
-            Some(logs) => {
-                verify_checkpoint_from_entry_log(entry, inclusion_proof, rekor_keys, logs)?
-            }
-        }
+        verify_checkpoint(entry, inclusion_proof, rekor_keys, logs)?;
     }
 
     if entry.inclusion_promise.is_some() {
@@ -183,72 +168,8 @@ fn verify_merkle_inclusion(entry: &TransparencyLogEntry, proof: &InclusionProof)
     .map_err(|e| Error::inclusion_proof(format!("inclusion proof verification failed: {}", e)))
 }
 
-/// Verify a checkpoint signature using the trusted root
-pub fn verify_checkpoint(
-    checkpoint_envelope: &str,
-    inclusion_proof: &InclusionProof,
-    is_v2: bool,
-    rekor_keys: &Keyring,
-) -> Result<()> {
-    let checkpoint = parse_checkpoint(checkpoint_envelope, inclusion_proof, is_v2)?;
-
-    // A checkpoint can contain log and witness signatures. TrustedRoot keeps
-    // validity metadata alongside each parsed verification key. Four-byte
-    // checkpoint hints may collide, so try every matching key and do not let
-    // an invalid matching signature suppress a later valid log signature.
-
-    let message = checkpoint.signed_data();
-    let now = jiff::Timestamp::now();
-    let mut found_matching_key = false;
-    for sig in checkpoint.signatures() {
-        for key in rekor_keys.keys_by_hint(&sig.key_id, now) {
-            found_matching_key = true;
-            if key.verify(message, &sig.signature).is_ok() {
-                return Ok(());
-            }
-        }
-    }
-
-    let message = if found_matching_key {
-        "No valid Rekor signature found on checkpoint"
-    } else {
-        "No matching Rekor key found for checkpoint signature"
-    };
-    Err(Error::checkpoint(message.to_string()))
-}
-
-/// Parse the signed note and check Rekor v1's duplicated root hash.
-fn parse_checkpoint(
-    checkpoint_envelope: &str,
-    inclusion_proof: &InclusionProof,
-    is_v2: bool,
-) -> Result<Checkpoint> {
-    // Parse the checkpoint (signed note)
-    let checkpoint = Checkpoint::from_text(checkpoint_envelope)
-        .map_err(|e| Error::checkpoint(format!("Failed to parse checkpoint: {}", e)))?;
-
-    // Rekor v1 requires internal consistency with its duplicate proof root.
-    // Rekor v2 explicitly treats that field as unauthenticated and ignores it.
-    let checkpoint_root_hash = checkpoint.root_hash();
-    let proof_root_hash = &inclusion_proof.root_hash;
-
-    if !is_v2 && checkpoint_root_hash.as_bytes() != proof_root_hash.as_bytes() {
-        return Err(Error::checkpoint(format!(
-            "Checkpoint root hash mismatch: expected {}, got {}",
-            checkpoint_root_hash.to_hex(),
-            proof_root_hash.to_hex()
-        )));
-    }
-
-    Ok(checkpoint)
-}
-
 /// The trusted Rekor logs, by log ID, with the checkpoint origin each one
 /// signs under.
-///
-/// Used when a policy binds checkpoints to the entry's own log. Without that
-/// binding, [`verify_checkpoint`] accepts a checkpoint signed by any trusted
-/// Rekor key, even one belonging to a different log than the entry's.
 pub(crate) struct RekorLogs {
     origins: HashMap<Sha256Hash, Option<String>>,
 }
@@ -308,18 +229,29 @@ fn log_origin(base_url: &str) -> Option<String> {
 /// line, must also equal the origin of that log (the host of its base URL).
 /// Rekor v1 origins carry a tree ID that the trusted root does not record, so
 /// only the signing key is bound for them.
-fn verify_checkpoint_from_entry_log(
+pub fn verify_checkpoint(
     entry: &TransparencyLogEntry,
     inclusion_proof: &InclusionProof,
     rekor_keys: &Keyring,
     logs: &RekorLogs,
 ) -> Result<()> {
     let is_v2 = is_rekor_v2(entry);
-    let checkpoint = parse_checkpoint(
-        inclusion_proof.checkpoint.envelope(),
-        inclusion_proof,
-        is_v2,
-    )?;
+    // Parse the checkpoint (signed note)
+    let checkpoint = Checkpoint::from_text(inclusion_proof.checkpoint.envelope())
+        .map_err(|e| Error::checkpoint(format!("Failed to parse checkpoint: {}", e)))?;
+
+    // Rekor v1 requires internal consistency with its duplicate proof root.
+    // Rekor v2 explicitly treats that field as unauthenticated and ignores it.
+    let checkpoint_root_hash = checkpoint.root_hash();
+    let proof_root_hash = &inclusion_proof.root_hash;
+
+    if !is_v2 && checkpoint_root_hash.as_bytes() != proof_root_hash.as_bytes() {
+        return Err(Error::checkpoint(format!(
+            "Checkpoint root hash mismatch: expected {}, got {}",
+            checkpoint_root_hash.to_hex(),
+            proof_root_hash.to_hex()
+        )));
+    }
 
     let log_id = Sha256Hash::try_from(entry.log_id.key_id.as_bytes())
         .map_err(|e| Error::malformed_entry(format!("invalid Rekor log ID: {e}")))?;
@@ -458,7 +390,7 @@ mod tests {
         assert!(validate_integrated_time(ts(NOW), ts(NOW), ts(NOW - 600), ts(NOW + 600)).is_ok());
     }
 
-    mod checkpoint_log_binding {
+    mod checkpoint_verification {
         use super::*;
         use base64::engine::general_purpose::STANDARD;
         use base64::Engine;
@@ -546,12 +478,8 @@ mod tests {
                 .unwrap()
             }
 
-            fn verify_default(&self, entry: &TransparencyLogEntry) -> Result<()> {
-                verify_entry_inclusion(entry, &self.keyring, None)
-            }
-
-            fn verify_with_binding(&self, entry: &TransparencyLogEntry) -> Result<()> {
-                verify_entry_inclusion(entry, &self.keyring, Some(&self.rekor_logs))
+            fn verify(&self, entry: &TransparencyLogEntry) -> Result<()> {
+                verify_entry_inclusion(entry, &self.keyring, &self.rekor_logs)
             }
         }
 
@@ -568,15 +496,14 @@ mod tests {
         }
 
         #[test]
-        fn test_own_log_signature_passes_either_way() {
+        fn test_own_log_signature_is_accepted() {
             let fixture = Fixture::new();
             let note = Fixture::note(ORIGIN_A);
             let entry = Fixture::entry(
                 &fixture.log_a.id,
                 &checkpoint(&note, &[fixture.log_a.sign(ORIGIN_A, &note)]),
             );
-            fixture.verify_default(&entry).unwrap();
-            fixture.verify_with_binding(&entry).unwrap();
+            fixture.verify(&entry).unwrap();
         }
 
         #[test]
@@ -593,23 +520,19 @@ mod tests {
                 ],
             );
             let entry = Fixture::entry(&fixture.log_a.id, &checkpoint);
-            fixture.verify_default(&entry).unwrap();
-            fixture.verify_with_binding(&entry).unwrap();
+            fixture.verify(&entry).unwrap();
         }
 
         #[test]
-        fn test_checkpoint_from_another_trusted_log_is_rejected_only_with_binding() {
-            // Accepted by default, as in earlier releases; rejected when the
-            // checkpoint must come from the entry's own log.
+        fn test_checkpoint_from_another_trusted_log_is_rejected() {
             let fixture = Fixture::new();
             let note = Fixture::note(ORIGIN_A);
             let entry = Fixture::entry(
                 &fixture.log_a.id,
                 &checkpoint(&note, &[fixture.log_b.sign(ORIGIN_A, &note)]),
             );
-            fixture.verify_default(&entry).unwrap();
             assert_checkpoint_error(
-                fixture.verify_with_binding(&entry),
+                fixture.verify(&entry),
                 "checkpoint has no valid signature from the entry's log",
             );
         }
@@ -622,9 +545,8 @@ mod tests {
                 &fixture.log_a.id,
                 &checkpoint(&note, &[fixture.log_a.sign(ORIGIN_B, &note)]),
             );
-            fixture.verify_default(&entry).unwrap();
             assert_checkpoint_error(
-                fixture.verify_with_binding(&entry),
+                fixture.verify(&entry),
                 "checkpoint origin \"log-b.example.com\" does not match the entry's log \"log-a.example.com\"",
             );
         }
@@ -637,9 +559,8 @@ mod tests {
                 &fixture.log_a.id,
                 &checkpoint(&note, &[fixture.log_a.sign("someone-else.example", &note)]),
             );
-            fixture.verify_default(&entry).unwrap();
             assert_checkpoint_error(
-                fixture.verify_with_binding(&entry),
+                fixture.verify(&entry),
                 "checkpoint has no valid signature from the entry's log",
             );
         }
@@ -661,11 +582,10 @@ mod tests {
                 &note,
                 &[fixture.log_a.sign("other-origin.example.com", &note)],
             ));
-            fixture.verify_with_binding(&entry).unwrap();
+            fixture.verify(&entry).unwrap();
             let entry = v1(&checkpoint(&note, &[fixture.log_b.sign(ORIGIN_B, &note)]));
-            fixture.verify_default(&entry).unwrap();
             assert_checkpoint_error(
-                fixture.verify_with_binding(&entry),
+                fixture.verify(&entry),
                 "checkpoint has no valid signature from the entry's log",
             );
         }
@@ -679,9 +599,8 @@ mod tests {
                 &unknown,
                 &checkpoint(&note, &[fixture.log_a.sign(ORIGIN_A, &note)]),
             );
-            fixture.verify_default(&entry).unwrap();
             assert!(matches!(
-                fixture.verify_with_binding(&entry),
+                fixture.verify(&entry),
                 Err(Error::TransparencyLog(
                     crate::error::TransparencyLogError::UnknownLog { .. }
                 ))
