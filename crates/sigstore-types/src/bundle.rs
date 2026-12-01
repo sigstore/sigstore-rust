@@ -127,12 +127,22 @@ impl Bundle {
         serde_json::from_str(json).map_err(Error::Json)
     }
 
-    /// Serialize the bundle to JSON
+    /// Serialize the bundle to canonical JSON ([RFC 8785], JCS): object keys
+    /// sorted, no whitespace, and numbers and strings in one fixed form.
+    ///
+    /// The output does not depend on how this crate declares its types, so a
+    /// bundle can be stored where its bytes must be reproducible, for example
+    /// under a content hash. The signature covers the DSSE payload or the
+    /// artifact, not the bundle JSON, so a re-encoded bundle verifies the
+    /// same.
+    ///
+    /// [RFC 8785]: https://www.rfc-editor.org/rfc/rfc8785
     pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string(self).map_err(Error::Json)
+        serde_json_canonicalizer::to_string(self).map_err(Error::Json)
     }
 
-    /// Serialize the bundle to pretty-printed JSON
+    /// Serialize the bundle to pretty-printed JSON, for people to read. Keys
+    /// follow the struct field order; use [`Bundle::to_json`] for stable bytes.
     pub fn to_json_pretty(&self) -> Result<String> {
         serde_json::to_string_pretty(self).map_err(Error::Json)
     }
@@ -771,6 +781,28 @@ mod tests {
             "checkpoint": {"envelope": ""}
         }"#;
         assert!(serde_json::from_str::<InclusionProof>(json).is_err());
+    }
+
+    #[test]
+    fn test_to_json_is_canonical() {
+        let json = include_str!("../test_data/cosign_v3_missing_fields.json");
+        let bundle = Bundle::from_json(json).unwrap();
+        let canonical = bundle.to_json().unwrap();
+
+        // Keys are sorted at every level and there is no whitespace, unlike
+        // the struct order (`mediaType` first). Without `preserve_order`,
+        // serde_json keeps object keys sorted, which for ASCII keys and no
+        // floats is exactly the JCS form, so it gives an independent
+        // expected value.
+        let value = serde_json::to_value(&bundle).unwrap();
+        assert_eq!(canonical, serde_json::to_string(&value).unwrap());
+        assert!(canonical.starts_with(r#"{"dsseEnvelope":"#), "{canonical}");
+
+        // Stable: parsing the canonical form gives the same bundle and the
+        // same bytes again.
+        let reparsed = Bundle::from_json(&canonical).unwrap();
+        assert_eq!(reparsed, bundle);
+        assert_eq!(reparsed.to_json().unwrap(), canonical);
     }
 
     #[test]
