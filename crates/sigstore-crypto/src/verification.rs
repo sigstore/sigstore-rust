@@ -244,6 +244,7 @@ pub(crate) fn verify_ed25519ph_prehashed(
 }
 
 /// A public key for verification
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerificationKey {
     /// Raw public key bytes (format depends on scheme)
     bytes: Vec<u8>,
