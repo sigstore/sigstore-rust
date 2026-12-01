@@ -62,12 +62,6 @@ let policy = VerificationPolicy::new(
 verifier.verify(artifact_bytes, &bundle, &policy)?;
 ```
 
-Checkpoints must be signed by the entry's own trusted log key. Rekor v2 also
-requires the checkpoint origin and log signature-line name to match the host
-of that log's base URL in the trusted root. The URL must be absolute HTTP(S),
-with a host and no user info; missing or invalid URLs fail verification.
-Rekor v1 binds only the signing key because the trusted root lacks its tree ID.
-
 ### Signing an Artifact
 
 ```rust

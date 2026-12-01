@@ -5,7 +5,6 @@
 
 use crate::error::{Error, Result};
 use serde::Serialize;
-use sigstore_crypto::Checkpoint;
 use sigstore_crypto::Keyring;
 use sigstore_trust_root::TrustedRoot;
 use sigstore_types::bundle::InclusionProof;
@@ -236,9 +235,10 @@ pub fn verify_checkpoint(
     logs: &RekorLogs,
 ) -> Result<()> {
     let is_v2 = is_rekor_v2(entry);
-    // Parse the checkpoint (signed note)
-    let checkpoint = Checkpoint::from_text(inclusion_proof.checkpoint.envelope())
-        .map_err(|e| Error::checkpoint(format!("Failed to parse checkpoint: {}", e)))?;
+    let checkpoint = inclusion_proof
+        .checkpoint
+        .checkpoint()
+        .ok_or_else(|| Error::checkpoint("Inclusion proof has no checkpoint".to_string()))?;
 
     // Rekor v1 requires internal consistency with its duplicate proof root.
     // Rekor v2 explicitly treats that field as unauthenticated and ignores it.
