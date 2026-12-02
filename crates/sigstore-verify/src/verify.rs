@@ -445,6 +445,7 @@ pub struct Verifier {
     /// Trusted root containing verification material
     trusted_root: TrustedRoot,
     rekor_keys: sigstore_crypto::Keyring,
+    rekor_logs: crate::verify_impl::tlog::RekorLogs,
     pub(crate) ct_keys: Vec<(SigningScheme, sigstore_crypto::Keyring)>,
     pub(crate) fulcio_anchors: Vec<crate::verify_impl::helpers::FulcioAnchor>,
 }
@@ -529,6 +530,7 @@ impl Verifier {
         }
         Ok(Self {
             trusted_root: trusted_root.clone(),
+            rekor_logs: crate::verify_impl::tlog::RekorLogs::new(trusted_root)?,
             rekor_keys,
             ct_keys,
             fulcio_anchors,
@@ -550,6 +552,13 @@ impl Verifier {
     ///   against the public key it holds.
     ///
     /// A bundle of the other kind is rejected.
+    ///
+    /// Checkpoints must be signed by the entry's own trusted log key. For
+    /// Rekor v2, the checkpoint origin and the log's signature-line name must
+    /// equal the host of that log's base URL in the trusted root. A missing or
+    /// invalid base URL fails verification: it must be an absolute HTTP(S)
+    /// URL with a host and no user info. Rekor v1 binds only the key because
+    /// the trusted root does not record the tree ID in its checkpoint origin.
     ///
     /// # Example
     ///
@@ -797,6 +806,7 @@ impl Verifier {
             let integrated_time = crate::verify_impl::tlog::verify_tlog_entries(
                 bundle,
                 &self.rekor_keys,
+                &self.rekor_logs,
                 cert_info.not_before,
                 cert_info.not_after,
             )?;
@@ -862,7 +872,11 @@ impl Verifier {
         // SETs) without certificate time validation.
         if policy.verify_tlog {
             for entry in &bundle.verification_material.tlog_entries {
-                crate::verify_impl::tlog::verify_entry_inclusion(entry, &self.rekor_keys)?;
+                crate::verify_impl::tlog::verify_entry_inclusion(
+                    entry,
+                    &self.rekor_keys,
+                    &self.rekor_logs,
+                )?;
 
                 let is_rekor_v1 = matches!(
                     entry.kind_version,
