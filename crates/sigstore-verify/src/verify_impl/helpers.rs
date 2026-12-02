@@ -8,7 +8,6 @@ use const_oid::db::rfc5912::ID_KP_CODE_SIGNING;
 use rustls_pki_types::{CertificateDer, UnixTime};
 use sigstore_crypto::{CertificateInfo, WEBPKI_VERIFICATION_ALGS};
 use sigstore_trust_root::{TrustedRoot, TsaAuthority};
-use sigstore_types::bundle::{VerificationMaterialContent, X509Certificate};
 use sigstore_types::{
     Bundle, DerCertificate, DerPublicKey, KindVersion, SignatureBytes, SignatureContent,
     TimestampToken,
@@ -255,42 +254,12 @@ pub fn validate_certificate_time(
     Ok(())
 }
 
-/// The signing certificate of a bundle and the intermediates shipped with it.
-///
-/// Only certificate-based verification material produces a chain, so
-/// public-key bundles cannot reach chain verification.
-#[derive(Clone, Copy)]
-pub(crate) struct SigningCertificateChain<'a> {
-    leaf: &'a DerCertificate,
-    intermediates: &'a [X509Certificate],
-}
-
-impl<'a> SigningCertificateChain<'a> {
-    /// Returns `None` when the material carries no certificate (a public key).
-    pub(crate) fn from_material(material: &'a VerificationMaterialContent) -> Option<Self> {
-        match material {
-            VerificationMaterialContent::Certificate(cert) => Some(Self {
-                leaf: &cert.raw_bytes,
-                intermediates: &[],
-            }),
-            VerificationMaterialContent::X509CertificateChain { certificates } => {
-                let (leaf, intermediates) = certificates.split_first()?;
-                Some(Self {
-                    leaf: &leaf.raw_bytes,
-                    intermediates,
-                })
-            }
-            _ => None,
-        }
-    }
-}
-
 /// Verify the certificate chain to the Fulcio root of trust
 ///
-/// This function verifies that the signing certificate chains to a trusted
-/// Fulcio root certificate whose authority's validity window covers the given
-/// authenticated signing time. It also verifies that the certificate has the
-/// CODE_SIGNING extended key usage.
+/// This function verifies that the signing certificate chains, through
+/// trusted-root certificates only, to a trusted Fulcio root certificate whose
+/// authority's validity window covers the given authenticated signing time. It
+/// also verifies that the certificate has the CODE_SIGNING extended key usage.
 ///
 /// On success, returns the SubjectPublicKeyInfo of the leaf's direct issuer
 /// taken from the *verified* path. This is the canonical source for the issuer
@@ -298,7 +267,7 @@ impl<'a> SigningCertificateChain<'a> {
 /// leaf, so it disambiguates Fulcio intermediates that share a subject name but
 /// have different keys (as in Sigstore staging's multi-region deployment).
 pub fn verify_certificate_chain(
-    chain: SigningCertificateChain<'_>,
+    leaf: &DerCertificate,
     validation_time: jiff::Timestamp,
     fulcio_anchors: &[FulcioAnchor],
 ) -> Result<DerPublicKey> {
@@ -317,15 +286,8 @@ pub fn verify_certificate_chain(
         .into());
     }
 
-    // Convert intermediate certificates to CertificateDer
-    let intermediate_certs: Vec<CertificateDer<'_>> = chain
-        .intermediates
-        .iter()
-        .map(|c| CertificateDer::from(c.raw_bytes.as_bytes()))
-        .collect();
-
     // Parse the end-entity certificate for webpki
-    let ee_cert_der_ref = CertificateDer::from(chain.leaf.as_bytes());
+    let ee_cert_der_ref = CertificateDer::from(leaf.as_bytes());
     let end_entity_cert = EndEntityCert::try_from(&ee_cert_der_ref).map_err(|e| {
         Error::cert_malformed(format!("failed to parse end-entity certificate: {}", e))
     })?;
@@ -345,7 +307,7 @@ pub fn verify_certificate_chain(
         .verify_for_usage(
             WEBPKI_VERIFICATION_ALGS,
             &trust_anchors,
-            &intermediate_certs,
+            &[],
             verification_time,
             KeyUsage::required(ID_KP_CODE_SIGNING.as_bytes()),
             None, // No CRL/OCSP revocation checking (matches sigstore-python)
@@ -423,16 +385,14 @@ mod tests {
             "../../test_data/bundles/conda-attestation.sigstore.json"
         ))
         .unwrap();
-        let leaf =
-            sigstore_crypto::parse_certificate_info(bundle.signing_certificate().unwrap()).unwrap();
-        let chain =
-            SigningCertificateChain::from_material(&bundle.verification_material.content).unwrap();
+        let cert = bundle.signing_certificate().unwrap();
+        let leaf = sigstore_crypto::parse_certificate_info(cert).unwrap();
         let second = jiff::SignedDuration::from_secs(1);
 
-        verify_certificate_chain(chain, leaf.not_before, &anchors).unwrap();
+        verify_certificate_chain(cert, leaf.not_before, &anchors).unwrap();
 
         let late = leaf.not_after + second;
-        match verify_certificate_chain(chain, late, &anchors) {
+        match verify_certificate_chain(cert, late, &anchors) {
             Err(Error::Certificate(CertificateError::Expired { time, not_after })) => {
                 assert_eq!((time, not_after), (late, leaf.not_after));
             }
@@ -440,7 +400,7 @@ mod tests {
         }
 
         let early = leaf.not_before - second;
-        match verify_certificate_chain(chain, early, &anchors) {
+        match verify_certificate_chain(cert, early, &anchors) {
             Err(Error::Certificate(CertificateError::NotYetValid { time, not_before })) => {
                 assert_eq!((time, not_before), (early, leaf.not_before));
             }
@@ -507,7 +467,6 @@ mod tests {
             "../../test_data/sct-multi-intermediate/staging_bundle.sigstore.json"
         ))
         .expect("failed to parse staging bundle");
-        let material = &bundle.verification_material.content;
 
         // Sanity check: the trusted root really does contain two Fulcio
         // intermediates that share the same subject name, which is the
@@ -534,17 +493,13 @@ mod tests {
         // verification uses it. Before the fix, SCT verification returned
         // Err("SCT signature verification failed: ... signature invalid").
         let verifier = crate::Verifier::new(&trusted_root).unwrap();
-        let chain = SigningCertificateChain::from_material(material)
+        let leaf = bundle
+            .signing_certificate()
             .expect("fixture must have a signing certificate");
-        let issuer_spki =
-            verify_certificate_chain(chain, validation_time, &verifier.fulcio_anchors)
-                .expect("certificate chain should verify against the staging root");
-        super::super::sct::verify_sct(
-            chain.leaf.as_bytes(),
-            issuer_spki.as_bytes(),
-            &verifier.ct_keys,
-        )
-        .expect("SCT verification should succeed once the correct issuer is selected");
+        let issuer_spki = verify_certificate_chain(leaf, validation_time, &verifier.fulcio_anchors)
+            .expect("certificate chain should verify against the staging root");
+        super::super::sct::verify_sct(leaf.as_bytes(), issuer_spki.as_bytes(), &verifier.ct_keys)
+            .expect("SCT verification should succeed once the correct issuer is selected");
     }
 
     /// Tests for TOB-SIGSTORE-11: an RFC 3161 timestamp must be temporally
