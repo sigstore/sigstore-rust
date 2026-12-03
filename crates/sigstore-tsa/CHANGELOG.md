@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-tsa-v0.17.0...sigstore-tsa-v0.18.0) - 2026-12-03
+
+### Other
+
+- *(tsa)* [**breaking**] typed HTTP, response and status errors ([#356](https://github.com/sigstore/sigstore-rust/pull/356))
+
 ## [0.15.1](https://github.com/sigstore/sigstore-rust/compare/sigstore-tsa-v0.15.0...sigstore-tsa-v0.15.1) - 2026-10-23
 
 ### Fixed

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-bundle-v0.17.0...sigstore-bundle-v0.18.0) - 2026-12-03
+
+### Other
+
+- update Cargo.toml dependencies
+
 ## [0.15.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-bundle-v0.14.0...sigstore-bundle-v0.15.0) - 2026-10-13
 
 ### Other

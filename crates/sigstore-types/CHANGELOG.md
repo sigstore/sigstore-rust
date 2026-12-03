@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-types-v0.17.0...sigstore-types-v0.18.0) - 2026-12-03
+
+### Added
+
+- *(types)* [**breaking**] serialize bundles as canonical JSON (RFC 8785) ([#383](https://github.com/sigstore/sigstore-rust/pull/383))
+
+### Other
+
+- *(types)* [**breaking**] typed length, encoding and log index errors ([#354](https://github.com/sigstore/sigstore-rust/pull/354))
+
 ## [0.15.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-types-v0.14.0...sigstore-types-v0.15.0) - 2026-10-13
 
 ### Added

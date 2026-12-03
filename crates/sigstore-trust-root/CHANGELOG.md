@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-trust-root-v0.17.0...sigstore-trust-root-v0.18.0) - 2026-12-03
+
+### Other
+
+- *(trust-root)* [**breaking**] typed log-key and TUF errors ([#355](https://github.com/sigstore/sigstore-rust/pull/355))
+
 ## [0.16.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-trust-root-v0.15.1...sigstore-trust-root-v0.16.0) - 2026-11-09
 
 ### Added
