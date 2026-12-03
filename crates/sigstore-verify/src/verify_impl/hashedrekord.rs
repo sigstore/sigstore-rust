@@ -102,9 +102,11 @@ pub(crate) fn verify_hashedrekord_entry(
 /// Validate artifact hash matches expected hash
 fn validate_artifact_hash(artifact_hash: &[u8], expected_hash: &[u8]) -> Result<()> {
     if artifact_hash != expected_hash {
-        return Err(Error::ArtifactMismatch(
-            "artifact hash mismatch for hashedrekord entry".to_string(),
-        ));
+        return Err(Error::entry_mismatch(format!(
+            "hashedrekord digest mismatch: computed {}, expected {}",
+            hex::encode(artifact_hash),
+            hex::encode(expected_hash),
+        )));
     }
 
     Ok(())
@@ -687,10 +689,10 @@ mod tests {
 
             let wrong =
                 PreparedArtifact::from_artifact(Artifact::Blob(b"other"), &requirements).unwrap();
-            assert!(matches!(
+            assert_entry_mismatch(
                 verify_hashedrekord_entry(tlog, &bundle, &wrong, Some(&managed_key)),
-                Err(Error::ArtifactMismatch(_))
-            ));
+                "hashedrekord digest mismatch",
+            );
         }
     }
 
@@ -747,20 +749,14 @@ mod tests {
     fn test_digest_value_must_match_the_pae() {
         let mut entry = Entry::conforming_p384();
         entry.digest[0] ^= 1;
-        assert!(matches!(
-            entry.verify(P384_KEY),
-            Err(Error::ArtifactMismatch(_))
-        ));
+        assert_entry_mismatch(entry.verify(P384_KEY), "hashedrekord digest mismatch");
 
         // SHA-384 of the payload alone is not the logged digest.
         let entry = Entry {
             digest: sigstore_crypto::sha384(&statement()).as_bytes().to_vec(),
             ..Entry::conforming_p384()
         };
-        assert!(matches!(
-            entry.verify(P384_KEY),
-            Err(Error::ArtifactMismatch(_))
-        ));
+        assert_entry_mismatch(entry.verify(P384_KEY), "hashedrekord digest mismatch");
     }
 
     #[test]
@@ -785,10 +781,10 @@ mod tests {
         };
         let digest = sigstore_crypto::sha384(b"artifact");
         verify(digest.as_bytes(), Artifact::Blob(b"artifact")).unwrap();
-        assert!(matches!(
+        assert_entry_mismatch(
             verify(digest.as_bytes(), Artifact::Blob(b"other")),
-            Err(Error::ArtifactMismatch(_))
-        ));
+            "hashedrekord digest mismatch",
+        );
         // A SHA-256 digest of the artifact cannot be checked against a
         // SHA-384 entry, so verification fails closed.
         let sha256 = sigstore_crypto::sha256(b"artifact");

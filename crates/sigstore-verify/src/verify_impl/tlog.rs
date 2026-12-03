@@ -135,9 +135,10 @@ pub fn verify_entry_inclusion(
 /// The checkpoint signature check authenticates the selected root.
 fn verify_merkle_inclusion(entry: &TransparencyLogEntry, proof: &InclusionProof) -> Result<()> {
     let (leaf_index, tree_size, root_hash) = if is_rekor_v2(entry) {
-        let checkpoint = proof.checkpoint.checkpoint().ok_or_else(|| {
-            Error::checkpoint("Rekor v2 inclusion proof has no checkpoint".to_string())
-        })?;
+        let checkpoint = proof
+            .checkpoint
+            .checkpoint()
+            .ok_or_else(|| Error::from(crate::error::TransparencyLogError::MissingCheckpoint))?;
         let leaf_index = entry.log_index.get();
         (leaf_index, checkpoint.tree_size(), *checkpoint.root_hash())
     } else {
@@ -229,7 +230,7 @@ pub fn verify_checkpoint(
     let checkpoint = inclusion_proof
         .checkpoint
         .checkpoint()
-        .ok_or_else(|| Error::checkpoint("Inclusion proof has no checkpoint".to_string()))?;
+        .ok_or(crate::error::TransparencyLogError::MissingCheckpoint)?;
 
     // Rekor v1 requires internal consistency with its duplicate proof root.
     // Rekor v2 explicitly treats that field as unauthenticated and ignores it.
@@ -237,11 +238,11 @@ pub fn verify_checkpoint(
     let proof_root_hash = &inclusion_proof.root_hash;
 
     if !is_v2 && checkpoint_root_hash.as_bytes() != proof_root_hash.as_bytes() {
-        return Err(Error::checkpoint(format!(
-            "Checkpoint root hash mismatch: expected {}, got {}",
-            checkpoint_root_hash.to_hex(),
-            proof_root_hash.to_hex()
-        )));
+        return Err(crate::error::TransparencyLogError::CheckpointRootMismatch {
+            checkpoint_root: *checkpoint_root_hash,
+            proof_root: *proof_root_hash,
+        }
+        .into());
     }
 
     let log_id = Sha256Hash::try_from(entry.log_id.key_id.as_bytes())
@@ -316,7 +317,7 @@ pub fn verify_set(entry: &TransparencyLogEntry, rekor_keys: &Keyring) -> Result<
     let promise = entry
         .inclusion_promise
         .as_ref()
-        .ok_or(Error::inclusion_promise("Missing inclusion promise".into()))?;
+        .ok_or(crate::error::TransparencyLogError::MissingInclusionPromise)?;
 
     // Find the key for the log ID. When the entry carries an integrated
     // time, require the log key's validity window to cover it: an entry must
@@ -770,6 +771,97 @@ mod tests {
                 Error::TransparencyLog(crate::error::TransparencyLogError::LogKeyNotValidAt { .. })
             ),
             "expected LogKeyNotValidAt, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_verify_checkpoint_empty_returns_missing_checkpoint() {
+        use sigstore_types::{
+            bundle::CheckpointData, CanonicalizedBody, LogId, LogIndex, LogKeyId,
+        };
+
+        let proof = InclusionProof::new(
+            LogIndex::new(0).unwrap(),
+            Sha256Hash::new([0u8; 32]),
+            1,
+            Vec::new(),
+            CheckpointData::new("").unwrap(),
+        );
+        let keyring = Keyring::new();
+        let logs = RekorLogs {
+            origins: HashMap::new(),
+        };
+        for kind_version in [KindVersion::HashedRekordV001, KindVersion::HashedRekordV002] {
+            let entry = TransparencyLogEntry::new(
+                LogIndex::new(0).unwrap(),
+                LogId::new(LogKeyId::new(vec![0u8; 32])),
+                kind_version,
+                CanonicalizedBody::new(b"{}".to_vec()),
+            );
+            let err = verify_checkpoint(&entry, &proof, &keyring, &logs)
+                .expect_err("empty checkpoint must fail");
+            assert!(
+                matches!(
+                    err,
+                    Error::TransparencyLog(crate::error::TransparencyLogError::MissingCheckpoint)
+                ),
+                "expected MissingCheckpoint ({kind_version:?}), got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_verify_checkpoint_root_mismatch_is_typed() {
+        use sigstore_crypto::KeyPair;
+        use sigstore_types::{
+            bundle::CheckpointData, CanonicalizedBody, LogId, LogIndex, LogKeyId,
+        };
+
+        let kp = KeyPair::generate_ecdsa_p256().unwrap();
+        let checkpoint_root = Sha256Hash::new([0xaa; 32]);
+        let proof_root = Sha256Hash::new([0xbb; 32]);
+        let note_body = format!(
+            "rekor.sigstore.dev - 1\n1\n{}\n",
+            checkpoint_root.to_base64()
+        );
+        let sig = kp.sign(note_body.as_bytes()).unwrap();
+        let mut sig_line = vec![0u8; 4];
+        sig_line.extend_from_slice(sig.as_bytes());
+        use base64::Engine as _;
+        let envelope = format!(
+            "{note_body}\n\u{2014} rekor.sigstore.dev {}\n",
+            base64::engine::general_purpose::STANDARD.encode(sig_line)
+        );
+        let proof = InclusionProof::new(
+            LogIndex::new(0).unwrap(),
+            proof_root,
+            1,
+            Vec::new(),
+            CheckpointData::new(envelope).unwrap(),
+        );
+        let entry = TransparencyLogEntry::new(
+            LogIndex::new(0).unwrap(),
+            LogId::new(LogKeyId::new(vec![0u8; 32])),
+            KindVersion::HashedRekordV001,
+            CanonicalizedBody::new(b"{}".to_vec()),
+        );
+        let keyring = Keyring::new();
+        let logs = RekorLogs {
+            origins: HashMap::new(),
+        };
+        let err = verify_checkpoint(&entry, &proof, &keyring, &logs)
+            .expect_err("mismatched root must fail");
+        assert!(
+            matches!(
+                err,
+                Error::TransparencyLog(
+                    crate::error::TransparencyLogError::CheckpointRootMismatch {
+                        checkpoint_root: c,
+                        proof_root: p,
+                    }
+                ) if c == checkpoint_root && p == proof_root
+            ),
+            "expected CheckpointRootMismatch, got {err:?}"
         );
     }
 }
