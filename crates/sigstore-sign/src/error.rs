@@ -40,10 +40,6 @@ pub enum Error {
     #[error("crypto error: {0}")]
     Crypto(#[from] sigstore_crypto::Error),
 
-    /// Bundle error
-    #[error("bundle error: {0}")]
-    Bundle(#[from] sigstore_bundle::Error),
-
     /// The transparency log rejected the entry or returned an invalid
     /// response.
     #[error("Rekor error: {0}")]

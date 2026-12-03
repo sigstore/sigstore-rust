@@ -2146,7 +2146,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sigstore-merkle",
  "sigstore-types",
  "thiserror",
  "tokio",

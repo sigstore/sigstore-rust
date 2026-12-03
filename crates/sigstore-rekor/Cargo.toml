@@ -8,16 +8,14 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["rustls", "aws-lc-rs"]
+default = ["rustls"]
 client = ["dep:reqwest"]
 rustls = ["client", "reqwest/rustls"]
 rustls-no-provider = ["client", "reqwest/rustls-no-provider"]
 native-tls = ["client", "reqwest/native-tls"]
-aws-lc-rs = ["sigstore-merkle/aws-lc-rs"]
 
 [dependencies]
 sigstore-types = { workspace = true }
-sigstore-merkle = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 jiff = { workspace = true }
