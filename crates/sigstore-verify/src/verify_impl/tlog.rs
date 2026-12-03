@@ -74,18 +74,10 @@ fn validate_integrated_time(
     validate_integrated_time_not_in_future(time, now)?;
 
     // Check that integrated time is within certificate validity period
-    if time < not_before {
-        return Err(Error::integrated_time(format!(
-            "integrated time {} is before certificate validity (not_before: {})",
-            time, not_before
-        )));
-    }
-
-    if time > not_after {
-        return Err(Error::integrated_time(format!(
-            "integrated time {} is after certificate validity (not_after: {})",
-            time, not_after
-        )));
+    if time < not_before || time > not_after {
+        return Err(Error::integrated_time_outside_certificate(
+            time, not_before, not_after,
+        ));
     }
 
     Ok(())
@@ -96,10 +88,9 @@ pub(crate) fn validate_integrated_time_not_in_future(
     now: jiff::Timestamp,
 ) -> Result<()> {
     if time > now {
-        return Err(Error::integrated_time(format!(
-            "integrated time {} is in the future (current time: {})",
-            time, now
-        )));
+        return Err(
+            crate::error::TransparencyLogError::IntegratedTimeInFuture { time, now }.into(),
+        );
     }
     Ok(())
 }
@@ -255,9 +246,18 @@ pub fn verify_checkpoint(
 
     let log_id = Sha256Hash::try_from(entry.log_id.key_id.as_bytes())
         .map_err(|e| Error::malformed_entry(format!("invalid Rekor log ID: {e}")))?;
-    let key = rekor_keys
-        .key_started_by(&log_id, jiff::Timestamp::now())
-        .ok_or_else(|| Error::unknown_log(entry.log_id.key_id.to_string()))?;
+    let now = jiff::Timestamp::now();
+    let key = rekor_keys.key_started_by(&log_id, now).ok_or_else(|| {
+        if rekor_keys.key(&log_id).is_some() {
+            crate::error::TransparencyLogError::LogKeyNotValidAt {
+                log_id: entry.log_id.key_id.to_string(),
+                time: now,
+            }
+            .into()
+        } else {
+            Error::unknown_log(entry.log_id.key_id.to_string())
+        }
+    })?;
 
     let origin = if is_v2 {
         let origin = logs.origin(&log_id).ok_or_else(|| {
@@ -324,18 +324,31 @@ pub fn verify_set(entry: &TransparencyLogEntry, rekor_keys: &Keyring) -> Result<
     let decoded_key_id = entry.log_id.key_id.as_bytes();
     let key_id = Sha256Hash::try_from(decoded_key_id)
         .map_err(|e| Error::malformed_entry(format!("invalid Rekor log ID: {e}")))?;
-    let keyring = rekor_keys;
     let log_key = if let Some(integrated_ts) = entry.integrated_time {
-        keyring.key_at(&key_id, integrated_ts).ok_or_else(|| {
-            Error::inclusion_promise(format!(
-                "No log key valid at integrated time {} for log ID {}",
-                integrated_ts, entry.log_id.key_id
-            ))
+        rekor_keys.key_at(&key_id, integrated_ts).ok_or_else(|| {
+            if rekor_keys.key(&key_id).is_some() {
+                crate::error::TransparencyLogError::LogKeyNotValidAt {
+                    log_id: entry.log_id.key_id.to_string(),
+                    time: integrated_ts,
+                }
+                .into()
+            } else {
+                Error::unknown_log(entry.log_id.key_id.to_string())
+            }
         })?
     } else {
-        keyring
-            .key_started_by(&key_id, jiff::Timestamp::now())
-            .ok_or_else(|| Error::unknown_log(entry.log_id.key_id.to_string()))?
+        let now = jiff::Timestamp::now();
+        rekor_keys.key_started_by(&key_id, now).ok_or_else(|| {
+            if rekor_keys.key(&key_id).is_some() {
+                crate::error::TransparencyLogError::LogKeyNotValidAt {
+                    log_id: entry.log_id.key_id.to_string(),
+                    time: now,
+                }
+                .into()
+            } else {
+                Error::unknown_log(entry.log_id.key_id.to_string())
+            }
+        })?
     };
 
     // Construct the payload (base64-encoded body)
@@ -382,7 +395,29 @@ mod tests {
         // Even one second in the future must be rejected.
         let err = validate_integrated_time(ts(NOW + 1), ts(NOW), ts(NOW - 600), ts(NOW + 600))
             .unwrap_err();
-        assert!(err.to_string().contains("is in the future"));
+        assert!(matches!(
+            err,
+            Error::TransparencyLog(crate::error::TransparencyLogError::IntegratedTimeInFuture {
+                time,
+                now
+            }) if time == ts(NOW + 1) && now == ts(NOW)
+        ));
+    }
+
+    #[test]
+    fn test_integrated_time_outside_certificate_is_typed() {
+        let err = validate_integrated_time(ts(NOW - 601), ts(NOW), ts(NOW - 600), ts(NOW + 600))
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::TransparencyLog(
+                crate::error::TransparencyLogError::IntegratedTimeOutsideCertificate {
+                    time,
+                    not_before,
+                    not_after,
+                }
+            ) if time == ts(NOW - 601) && not_before == ts(NOW - 600) && not_after == ts(NOW + 600)
+        ));
     }
 
     #[test]
@@ -640,5 +675,101 @@ mod tests {
         ] {
             assert_eq!(log_origin(url).as_deref(), origin, "{url:?}");
         }
+    }
+
+    #[test]
+    fn test_verify_set_distinguishes_unknown_log_from_invalid_key_window() {
+        use sigstore_crypto::{KeyPair, SigningScheme, VerificationKey};
+        use sigstore_types::{
+            CanonicalizedBody, InclusionPromise, LogId, LogIndex, LogKeyId, SignedTimestamp,
+            TimeRange,
+        };
+
+        let key_pair = KeyPair::generate_ecdsa_p256().unwrap();
+        let pub_der = key_pair.public_key_der().unwrap();
+        let vk = VerificationKey::from_der(&pub_der, SigningScheme::EcdsaP256Sha256).unwrap();
+
+        let known_id = Sha256Hash::new([0x11; 32]);
+        let future_id = Sha256Hash::new([0x12; 32]);
+        let unknown_id = Sha256Hash::new([0x22; 32]);
+
+        let mut keyring = Keyring::new();
+        keyring.add_key_with_validity(
+            known_id,
+            vk.clone(),
+            Some(TimeRange {
+                start: ts(NOW - 100),
+                end: Some(ts(NOW + 100)),
+            }),
+        );
+        keyring.add_key_with_validity(
+            future_id,
+            vk,
+            Some(TimeRange {
+                start: ts(4_000_000_000),
+                end: None,
+            }),
+        );
+
+        let make_entry = |id: Sha256Hash, integrated_time: Option<jiff::Timestamp>| {
+            let entry = TransparencyLogEntry::new(
+                LogIndex::new(1).unwrap(),
+                LogId::new(LogKeyId::new(id.as_bytes().to_vec())),
+                KindVersion::HashedRekordV001,
+                CanonicalizedBody::new(b"{}".to_vec()),
+            )
+            .with_inclusion_promise(InclusionPromise::new(SignedTimestamp::new(vec![0u8; 64])));
+            match integrated_time {
+                Some(t) => entry.with_integrated_time(t),
+                None => entry,
+            }
+        };
+
+        // Unknown log ID with an integrated_time must report UnknownLog, not LogKeyNotValidAt.
+        let unknown_entry = make_entry(unknown_id, Some(ts(NOW)));
+        let err = verify_set(&unknown_entry, &keyring).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::TransparencyLog(crate::error::TransparencyLogError::UnknownLog { .. })
+            ),
+            "expected UnknownLog, got {err:?}"
+        );
+
+        // Known log ID outside its validity window must report LogKeyNotValidAt.
+        let outside_entry = make_entry(known_id, Some(ts(NOW + 200)));
+        let err = verify_set(&outside_entry, &keyring).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::TransparencyLog(crate::error::TransparencyLogError::LogKeyNotValidAt {
+                    time,
+                    ..
+                }) if time == ts(NOW + 200)
+            ),
+            "expected LogKeyNotValidAt, got {err:?}"
+        );
+
+        // Unknown log ID without an integrated_time reports UnknownLog.
+        let unknown_no_time = make_entry(unknown_id, None);
+        let err = verify_set(&unknown_no_time, &keyring).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::TransparencyLog(crate::error::TransparencyLogError::UnknownLog { .. })
+            ),
+            "expected UnknownLog, got {err:?}"
+        );
+
+        // Known log ID whose validity window has not started yet reports LogKeyNotValidAt.
+        let future_no_time = make_entry(future_id, None);
+        let err = verify_set(&future_no_time, &keyring).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::TransparencyLog(crate::error::TransparencyLogError::LogKeyNotValidAt { .. })
+            ),
+            "expected LogKeyNotValidAt, got {err:?}"
+        );
     }
 }
