@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-sign-v0.17.0...sigstore-sign-v0.18.0) - 2026-12-03
+
+### Other
+
+- [**breaking**] type verify log IDs as LogKeyId and drop unused error variants ([#390](https://github.com/sigstore/sigstore-rust/pull/390))
+
 ## [0.17.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-sign-v0.16.0...sigstore-sign-v0.17.0) - 2026-11-22
 
 ### Fixed

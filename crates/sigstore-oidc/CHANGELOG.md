@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-oidc-v0.17.0...sigstore-oidc-v0.18.0) - 2026-12-03
+
+### Other
+
+- [**breaking**] type verify log IDs as LogKeyId and drop unused error variants ([#390](https://github.com/sigstore/sigstore-rust/pull/390))
+- *(oidc)* [**breaking**] typed transport, status and OAuth flow errors ([#359](https://github.com/sigstore/sigstore-rust/pull/359))
+
 ## [0.15.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-oidc-v0.14.0...sigstore-oidc-v0.15.0) - 2026-10-13
 
 ### Other

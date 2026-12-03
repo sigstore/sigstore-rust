@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-verify-v0.17.0...sigstore-verify-v0.18.0) - 2026-12-03
+
+### Added
+
+- *(crypto,rekor,verify)* support all default Rekor v2 algorithms ([#382](https://github.com/sigstore/sigstore-rust/pull/382))
+- *(rekor,verify)* verify P-384 Rekor v2 hashedrekord entries ([#375](https://github.com/sigstore/sigstore-rust/pull/375))
+
+### Fixed
+
+- *(verify)* always bind checkpoints to entry logs ([#385](https://github.com/sigstore/sigstore-rust/pull/385))
+
+### Other
+
+- [**breaking**] type verify log IDs as LogKeyId and drop unused error variants ([#390](https://github.com/sigstore/sigstore-rust/pull/390))
+- *(verify)* [**breaking**] typed signature, artifact, SCT and log evidence errors ([#369](https://github.com/sigstore/sigstore-rust/pull/369))
+- *(verify)* [**breaking**] typed transparency log time, key and certificate validity errors ([#368](https://github.com/sigstore/sigstore-rust/pull/368))
+
 ## [0.17.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-verify-v0.16.0...sigstore-verify-v0.17.0) - 2026-11-22
 
 ### Fixed

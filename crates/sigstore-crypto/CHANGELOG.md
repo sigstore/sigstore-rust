@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-crypto-v0.17.0...sigstore-crypto-v0.18.0) - 2026-12-03
+
+### Added
+
+- *(crypto)* derive Debug and Clone on VerificationKey and Keyring ([#364](https://github.com/sigstore/sigstore-rust/pull/364))
+- *(crypto,rekor,verify)* support all default Rekor v2 algorithms ([#382](https://github.com/sigstore/sigstore-rust/pull/382))
+
+### Other
+
+- *(crypto)* [**breaking**] typed signature, digest and keyring errors ([#362](https://github.com/sigstore/sigstore-rust/pull/362))
+
 ## [0.17.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-crypto-v0.16.0...sigstore-crypto-v0.17.0) - 2026-11-22
 
 ### Added
