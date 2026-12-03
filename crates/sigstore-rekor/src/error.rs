@@ -25,10 +25,6 @@ pub enum Error {
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
 
-    /// Merkle proof error
-    #[error("Merkle proof error: {0}")]
-    Merkle(#[from] sigstore_merkle::Error),
-
     /// The response did not have the expected shape
     #[error("invalid response: {0}")]
     InvalidResponse(String),

@@ -28,10 +28,6 @@ pub enum Error {
     /// proof of possession)
     #[error("failed to prepare the certificate request: {0}")]
     Signing(#[source] sigstore_crypto::Error),
-
-    /// JSON error
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
 }
 
 /// Result type for Fulcio operations

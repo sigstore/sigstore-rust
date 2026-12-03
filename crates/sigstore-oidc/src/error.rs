@@ -50,10 +50,6 @@ pub enum Error {
     /// callback or token response).
     #[error("OAuth error: {0}")]
     OAuth(String),
-
-    /// JSON error
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
 }
 
 /// Result type for OIDC operations
