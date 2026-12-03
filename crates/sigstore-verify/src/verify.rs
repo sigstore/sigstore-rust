@@ -4,7 +4,6 @@
 
 use crate::artifact::{ArtifactRequirements, PreparedArtifact};
 use crate::error::{Error, Result};
-use crate::verify_impl::helpers::SigningCertificateChain;
 use sigstore_bundle::validate_bundle_with_options;
 use sigstore_bundle::ValidationOptions;
 use sigstore_crypto::{parse_certificate_info, KeyAlgorithm, SigningScheme, SubjectAltName};
@@ -447,7 +446,7 @@ pub struct Verifier {
     rekor_keys: sigstore_crypto::Keyring,
     rekor_logs: crate::verify_impl::tlog::RekorLogs,
     pub(crate) ct_keys: Vec<(SigningScheme, sigstore_crypto::Keyring)>,
-    pub(crate) fulcio_anchors: Vec<crate::verify_impl::helpers::FulcioAnchor>,
+    pub(crate) fulcio_authorities: Vec<crate::verify_impl::helpers::FulcioAuthority>,
 }
 
 impl Verifier {
@@ -501,7 +500,7 @@ impl Verifier {
         .into_iter()
         .map(|scheme| Ok((scheme, trusted_root.ctfe_keys(scheme)?)))
         .collect::<Result<_>>()?;
-        let mut fulcio_anchors = Vec::new();
+        let mut fulcio_authorities = Vec::new();
         let authorities = trusted_root
             .certificate_authorities
             .iter()
@@ -521,11 +520,13 @@ impl Verifier {
             }
             for cert in &chain.certificates {
                 let der = rustls_pki_types::CertificateDer::from(cert.raw_bytes.as_bytes());
-                let anchor = webpki::anchor_from_trusted_cert(&der)
+                webpki::anchor_from_trusted_cert(&der)
                     .map_err(|e| Error::TrustedCertificate(Box::new(e)))?;
-                if is_fulcio {
-                    fulcio_anchors.push((anchor.to_owned(), window));
-                }
+            }
+            if is_fulcio {
+                fulcio_authorities.push(crate::verify_impl::helpers::FulcioAuthority::new(
+                    chain, window,
+                )?);
             }
         }
         Ok(Self {
@@ -533,7 +534,7 @@ impl Verifier {
             rekor_logs: crate::verify_impl::tlog::RekorLogs::new(trusted_root)?,
             rekor_keys,
             ct_keys,
-            fulcio_anchors,
+            fulcio_authorities,
         })
     }
 
@@ -734,17 +735,12 @@ impl Verifier {
         //      system therefore guarantees the issuer is available whenever SCT
         //      verification runs.
         if let CertificatePolicy::Verify { verify_sct } = policy.certificate {
-            let chain =
-                SigningCertificateChain::from_material(&bundle.verification_material.content)
-                    .ok_or_else(|| {
-                        Error::InvalidBundle("bundle has no signing certificate".into())
-                    })?;
             let mut issuer_spki = None;
             for &validation_time in &validation_times {
                 issuer_spki = Some(crate::verify_impl::helpers::verify_certificate_chain(
-                    chain,
+                    cert,
                     validation_time,
-                    &self.fulcio_anchors,
+                    &self.fulcio_authorities,
                 )?);
 
                 // Also verify the certificate is within its validity period
