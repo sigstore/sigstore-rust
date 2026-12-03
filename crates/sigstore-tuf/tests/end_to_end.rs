@@ -494,6 +494,46 @@ fn zero_signature_threshold_is_rejected() {
     assert!(err.to_string().contains("threshold 0"), "got: {err}");
 }
 
+/// A key listed under two key IDs contributes one signature toward a threshold.
+#[test]
+fn key_listed_under_two_keyids_counts_once() {
+    let kp = KeyPair::generate_ecdsa_p256().unwrap();
+    let (_, key) = key_entry(&kp);
+    let role = json!({ "keyids": ["a", "b"], "threshold": 2 });
+    let root_signed = json!({
+        "_type": "root",
+        "spec_version": "1.0.0",
+        "version": 1,
+        "expires": FAR_FUTURE,
+        "consistent_snapshot": false,
+        "keys": { "a": key.clone(), "b": key },
+        "roles": {
+            "root": role, "timestamp": role,
+            "snapshot": role, "targets": role,
+        },
+    });
+    let root_bytes = envelope(
+        root_signed.clone(),
+        vec![
+            signature(&root_signed, "a", &kp),
+            signature(&root_signed, "b", &kp),
+        ],
+    );
+    let err = sigstore_tuf::TrustedMetadataSet::from_root(&root_bytes)
+        .expect_err("one key must not meet a threshold of 2");
+    assert!(
+        matches!(
+            err,
+            sigstore_tuf::Error::ThresholdNotMet {
+                found: 1,
+                threshold: 2,
+                ..
+            }
+        ),
+        "got: {err}"
+    );
+}
+
 /// Metadata declaring a future major spec version must be rejected rather than
 /// interpreted with 1.x semantics.
 #[test]
