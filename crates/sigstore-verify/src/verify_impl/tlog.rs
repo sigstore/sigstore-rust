@@ -251,12 +251,12 @@ pub fn verify_checkpoint(
     let key = rekor_keys.key_started_by(&log_id, now).ok_or_else(|| {
         if rekor_keys.key(&log_id).is_some() {
             crate::error::TransparencyLogError::LogKeyNotValidAt {
-                log_id: entry.log_id.key_id.to_string(),
+                log_id: entry.log_id.key_id.clone(),
                 time: now,
             }
             .into()
         } else {
-            Error::unknown_log(entry.log_id.key_id.to_string())
+            Error::unknown_log(entry.log_id.key_id.clone())
         }
     })?;
 
@@ -329,12 +329,12 @@ pub fn verify_set(entry: &TransparencyLogEntry, rekor_keys: &Keyring) -> Result<
         rekor_keys.key_at(&key_id, integrated_ts).ok_or_else(|| {
             if rekor_keys.key(&key_id).is_some() {
                 crate::error::TransparencyLogError::LogKeyNotValidAt {
-                    log_id: entry.log_id.key_id.to_string(),
+                    log_id: entry.log_id.key_id.clone(),
                     time: integrated_ts,
                 }
                 .into()
             } else {
-                Error::unknown_log(entry.log_id.key_id.to_string())
+                Error::unknown_log(entry.log_id.key_id.clone())
             }
         })?
     } else {
@@ -342,12 +342,12 @@ pub fn verify_set(entry: &TransparencyLogEntry, rekor_keys: &Keyring) -> Result<
         rekor_keys.key_started_by(&key_id, now).ok_or_else(|| {
             if rekor_keys.key(&key_id).is_some() {
                 crate::error::TransparencyLogError::LogKeyNotValidAt {
-                    log_id: entry.log_id.key_id.to_string(),
+                    log_id: entry.log_id.key_id.clone(),
                     time: now,
                 }
                 .into()
             } else {
-                Error::unknown_log(entry.log_id.key_id.to_string())
+                Error::unknown_log(entry.log_id.key_id.clone())
             }
         })?
     };

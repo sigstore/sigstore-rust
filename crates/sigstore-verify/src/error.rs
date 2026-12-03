@@ -7,6 +7,7 @@
 //! human-readable detail, not something to match on.
 
 use sigstore_crypto::SubjectAltName;
+use sigstore_types::LogKeyId;
 use thiserror::Error;
 
 use crate::IdentityMatcher;
@@ -163,7 +164,7 @@ pub enum TransparencyLogError {
     #[error("unknown transparency log {log_id}")]
     UnknownLog {
         /// The log ID from the entry
-        log_id: String,
+        log_id: LogKeyId,
     },
 
     /// The inclusion proof does not prove the entry is in the log.
@@ -187,8 +188,8 @@ pub enum TransparencyLogError {
         proof_root: sigstore_types::Sha256Hash,
     },
 
-    /// The checkpoint (signed tree head) is missing, malformed, inconsistent
-    /// with the inclusion proof, or carries an invalid signature.
+    /// The checkpoint (signed tree head) is malformed, has a mismatched
+    /// origin, or carries an invalid signature.
     #[error("invalid checkpoint: {0}")]
     Checkpoint(String),
 
@@ -197,12 +198,12 @@ pub enum TransparencyLogError {
     #[error("no key for transparency log {log_id} is valid at {time}")]
     LogKeyNotValidAt {
         /// The log ID from the entry
-        log_id: String,
+        log_id: LogKeyId,
         /// The time the key had to be valid at
         time: jiff::Timestamp,
     },
 
-    /// The inclusion promise (Signed Entry Timestamp) is missing or invalid.
+    /// The inclusion promise (Signed Entry Timestamp) is invalid.
     #[error("invalid inclusion promise: {0}")]
     InclusionPromise(String),
 
@@ -311,7 +312,7 @@ impl Error {
     pub(crate) fn sct(detail: String) -> Self {
         CertificateError::Sct(detail).into()
     }
-    pub(crate) fn unknown_log(log_id: String) -> Self {
+    pub(crate) fn unknown_log(log_id: LogKeyId) -> Self {
         TransparencyLogError::UnknownLog { log_id }.into()
     }
     pub(crate) fn inclusion_proof(detail: String) -> Self {
