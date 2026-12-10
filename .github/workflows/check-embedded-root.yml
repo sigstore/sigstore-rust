@@ -56,6 +56,7 @@ jobs:
           delete-branch: true
           add-paths: crates/sigstore-trust-root/**
           commit-message: "trust-root: refresh embedded TUF data"
+          author: "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
           signoff: true
           title: "trust-root: refresh embedded TUF data"
           labels: embedded-root-update
