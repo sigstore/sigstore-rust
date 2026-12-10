@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1](https://github.com/sigstore/sigstore-rust/compare/sigstore-trust-root-v0.18.0...sigstore-trust-root-v0.18.1) - 2026-12-10
+
+### Other
+
+- refresh embedded TUF data ([#393](https://github.com/sigstore/sigstore-rust/pull/393))
+
 ## [0.18.0](https://github.com/sigstore/sigstore-rust/compare/sigstore-trust-root-v0.17.0...sigstore-trust-root-v0.18.0) - 2026-12-03
 
 ### Other
