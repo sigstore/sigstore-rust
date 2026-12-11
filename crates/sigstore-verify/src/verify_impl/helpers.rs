@@ -7,18 +7,68 @@ use crate::error::{Error, Result};
 use const_oid::db::rfc5912::ID_KP_CODE_SIGNING;
 use rustls_pki_types::{CertificateDer, UnixTime};
 use sigstore_crypto::{CertificateInfo, WEBPKI_VERIFICATION_ALGS};
+use sigstore_trust_root::trusted_root::CertChain;
 use sigstore_trust_root::{TrustedRoot, TsaAuthority};
-use sigstore_types::bundle::{VerificationMaterialContent, X509Certificate};
 use sigstore_types::{
-    Bundle, DerCertificate, DerPublicKey, KindVersion, SignatureBytes, SignatureContent,
+    Bundle, DerCertificate, DerPublicKey, KindVersion, SignatureBytes, SignatureContent, TimeRange,
     TimestampToken,
 };
 use webpki::{EndEntityCert, KeyUsage};
 
-pub(crate) type FulcioAnchor = (
-    rustls_pki_types::TrustAnchor<'static>,
-    Option<sigstore_types::TimeRange>,
-);
+/// A Fulcio `CertificateAuthority` entry of the trusted root. The last
+/// certificate of its chain is the trust anchor, the others are intermediates.
+pub(crate) struct FulcioAuthority {
+    anchor: rustls_pki_types::TrustAnchor<'static>,
+    /// `notBefore..=notAfter` of the trust anchor certificate.
+    anchor_validity: TimeRange,
+    intermediates: Vec<CertificateDer<'static>>,
+    valid_for: Option<TimeRange>,
+}
+
+impl FulcioAuthority {
+    pub(crate) fn new(chain: &CertChain, valid_for: Option<TimeRange>) -> Result<Self> {
+        use x509_cert::der::Decode;
+
+        let (anchor, intermediates) = chain.certificates.split_last().ok_or_else(|| {
+            Error::InvalidTrustRoot("trusted authority has an empty certificate chain".into())
+        })?;
+        let anchor = anchor.raw_bytes.as_bytes();
+        let validity = x509_cert::Certificate::from_der(anchor)
+            .map_err(|e| Error::TrustedCertificate(Box::new(e)))?
+            .tbs_certificate
+            .validity;
+        let timestamp = |time: x509_cert::time::Time| {
+            jiff::Timestamp::try_from(time.to_system_time())
+                .map_err(|e| Error::TrustedCertificate(Box::new(e)))
+        };
+        Ok(Self {
+            anchor: webpki::anchor_from_trusted_cert(&CertificateDer::from(anchor))
+                .map_err(|e| Error::TrustedCertificate(Box::new(e)))?
+                .to_owned(),
+            anchor_validity: TimeRange::new(
+                timestamp(validity.not_before)?,
+                Some(timestamp(validity.not_after)?),
+            ),
+            intermediates: intermediates
+                .iter()
+                .map(|cert| {
+                    let der = CertificateDer::from(cert.raw_bytes.as_bytes().to_vec());
+                    webpki::anchor_from_trusted_cert(&der)
+                        .map_err(|e| Error::TrustedCertificate(Box::new(e)))?;
+                    Ok(der)
+                })
+                .collect::<Result<_>>()?,
+            valid_for,
+        })
+    }
+
+    fn is_valid_at(&self, time: jiff::Timestamp) -> bool {
+        // webpki trust anchors carry only a name, key and name constraints,
+        // so the anchor certificate's validity period is checked here.
+        self.valid_for.is_none_or(|range| range.contains(time))
+            && self.anchor_validity.contains(time)
+    }
+}
 
 /// Extract signature from bundle content (needed for TSA verification).
 ///
@@ -255,42 +305,14 @@ pub fn validate_certificate_time(
     Ok(())
 }
 
-/// The signing certificate of a bundle and the intermediates shipped with it.
-///
-/// Only certificate-based verification material produces a chain, so
-/// public-key bundles cannot reach chain verification.
-#[derive(Clone, Copy)]
-pub(crate) struct SigningCertificateChain<'a> {
-    leaf: &'a DerCertificate,
-    intermediates: &'a [X509Certificate],
-}
-
-impl<'a> SigningCertificateChain<'a> {
-    /// Returns `None` when the material carries no certificate (a public key).
-    pub(crate) fn from_material(material: &'a VerificationMaterialContent) -> Option<Self> {
-        match material {
-            VerificationMaterialContent::Certificate(cert) => Some(Self {
-                leaf: &cert.raw_bytes,
-                intermediates: &[],
-            }),
-            VerificationMaterialContent::X509CertificateChain { certificates } => {
-                let (leaf, intermediates) = certificates.split_first()?;
-                Some(Self {
-                    leaf: &leaf.raw_bytes,
-                    intermediates,
-                })
-            }
-            _ => None,
-        }
-    }
-}
-
 /// Verify the certificate chain to the Fulcio root of trust
 ///
-/// This function verifies that the signing certificate chains to a trusted
-/// Fulcio root certificate whose authority's validity window covers the given
-/// authenticated signing time. It also verifies that the certificate has the
-/// CODE_SIGNING extended key usage.
+/// This function verifies that the signing certificate chains to the trust
+/// anchor of a Fulcio authority, using only that authority's certificates. The
+/// authority's `validFor` window and every certificate on the path must be
+/// valid at the given authenticated signing time. The certificate may be issued
+/// by any certificate of the authority's chain, and must have the CODE_SIGNING
+/// extended key usage and the digitalSignature key usage.
 ///
 /// On success, returns the SubjectPublicKeyInfo of the leaf's direct issuer
 /// taken from the *verified* path. This is the canonical source for the issuer
@@ -298,34 +320,26 @@ impl<'a> SigningCertificateChain<'a> {
 /// leaf, so it disambiguates Fulcio intermediates that share a subject name but
 /// have different keys (as in Sigstore staging's multi-region deployment).
 pub fn verify_certificate_chain(
-    chain: SigningCertificateChain<'_>,
+    leaf: &DerCertificate,
     validation_time: jiff::Timestamp,
-    fulcio_anchors: &[FulcioAnchor],
+    fulcio_authorities: &[FulcioAuthority],
 ) -> Result<DerPublicKey> {
-    // Only anchors authorized at this authenticated signing time may terminate
-    // the verified path. An unrelated authority cannot lend its validity window.
-    let trust_anchors: Vec<_> = fulcio_anchors
+    let authorities: Vec<_> = fulcio_authorities
         .iter()
-        .filter(|(_, window)| window.is_none_or(|range| range.contains(validation_time)))
-        .map(|(anchor, _)| anchor.clone())
+        .filter(|authority| authority.is_valid_at(validation_time))
         .collect();
 
-    if trust_anchors.is_empty() {
+    if authorities.is_empty() {
         return Err(crate::error::CertificateError::NoValidAuthority {
             time: validation_time,
         }
         .into());
     }
 
-    // Convert intermediate certificates to CertificateDer
-    let intermediate_certs: Vec<CertificateDer<'_>> = chain
-        .intermediates
-        .iter()
-        .map(|c| CertificateDer::from(c.raw_bytes.as_bytes()))
-        .collect();
+    check_signing_certificate_usage(leaf)?;
 
     // Parse the end-entity certificate for webpki
-    let ee_cert_der_ref = CertificateDer::from(chain.leaf.as_bytes());
+    let ee_cert_der_ref = CertificateDer::from(leaf.as_bytes());
     let end_entity_cert = EndEntityCert::try_from(&ee_cert_der_ref).map_err(|e| {
         Error::cert_malformed(format!("failed to parse end-entity certificate: {}", e))
     })?;
@@ -335,27 +349,69 @@ pub fn verify_certificate_chain(
         validation_time.as_second() as u64,
     ));
 
-    // Verify the certificate chain with CODE_SIGNING EKU
-    // This performs:
-    // - Chain building from end-entity to trust anchor
-    // - Signature verification at each step
-    // - Time validity checking
-    // - Extended Key Usage validation (CODE_SIGNING)
-    let path = end_entity_cert
-        .verify_for_usage(
+    // webpki checks signatures, validity, basic constraints and the EKU of
+    // the leaf and every intermediate. CA certificates may omit the EKU.
+    let mut error = webpki::Error::UnknownIssuer;
+    for authority in authorities {
+        match end_entity_cert.verify_for_usage(
             WEBPKI_VERIFICATION_ALGS,
-            &trust_anchors,
-            &intermediate_certs,
+            std::slice::from_ref(&authority.anchor),
+            &authority.intermediates,
             verification_time,
-            KeyUsage::required(ID_KP_CODE_SIGNING.as_bytes()),
+            KeyUsage::required_if_present(ID_KP_CODE_SIGNING.as_bytes()),
             None, // No CRL/OCSP revocation checking (matches sigstore-python)
             None, // No custom path validation callback needed
-        )
-        .map_err(chain_error)?;
+        ) {
+            Ok(path) => {
+                tracing::debug!("Certificate chain validated successfully with CODE_SIGNING EKU");
+                return issuer_spki_from_path(&path);
+            }
+            // The leaf does not chain to this authority.
+            Err(webpki::Error::UnknownIssuer) => {}
+            Err(e) => error = e,
+        }
+    }
 
-    tracing::debug!("Certificate chain validated successfully with CODE_SIGNING EKU");
+    Err(chain_error(error))
+}
 
-    issuer_spki_from_path(&path)
+fn check_signing_certificate_usage(leaf: &DerCertificate) -> Result<()> {
+    use x509_cert::der::Decode;
+    use x509_cert::ext::pkix::{ExtendedKeyUsage, KeyUsage as X509KeyUsage};
+
+    let cert = x509_cert::Certificate::from_der(leaf.as_bytes()).map_err(|e| {
+        Error::cert_malformed(format!("failed to parse end-entity certificate: {e}"))
+    })?;
+    let tbs = &cert.tbs_certificate;
+
+    let Some((_, eku)) = tbs
+        .get::<ExtendedKeyUsage>()
+        .map_err(|e| Error::cert_malformed(format!("invalid extended key usage: {e}")))?
+    else {
+        return Err(Error::cert_chain_invalid(
+            "signing certificate has no extended key usage".to_owned(),
+        ));
+    };
+    if !eku.0.contains(&ID_KP_CODE_SIGNING) {
+        return Err(Error::cert_chain_invalid(
+            "signing certificate lacks the CODE_SIGNING extended key usage".to_owned(),
+        ));
+    }
+
+    let Some((_, key_usage)) = tbs
+        .get::<X509KeyUsage>()
+        .map_err(|e| Error::cert_malformed(format!("invalid key usage: {e}")))?
+    else {
+        return Err(Error::cert_chain_invalid(
+            "signing certificate has no key usage".to_owned(),
+        ));
+    };
+    if !key_usage.digital_signature() {
+        return Err(Error::cert_chain_invalid(
+            "signing certificate key usage lacks digitalSignature".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Map a webpki path-validation error, keeping validity-window failures typed.
@@ -385,8 +441,7 @@ fn chain_error(error: webpki::Error) -> Error {
 /// webpki-verified path.
 ///
 /// The direct issuer is the leaf-proximal intermediate, or the trust anchor
-/// itself when the leaf was signed directly by an anchor — which is the common
-/// case for Sigstore, since Fulcio intermediates are shipped as trust anchors.
+/// itself when the leaf was signed directly by the anchor.
 fn issuer_spki_from_path(path: &webpki::VerifiedPath) -> Result<DerPublicKey> {
     let der = match path.intermediate_certificates().next() {
         // `Cert::subject_public_key_info()` already returns the full SPKI SEQUENCE.
@@ -418,21 +473,21 @@ mod tests {
         use crate::error::CertificateError;
         let trusted_root =
             TrustedRoot::from_json(sigstore_trust_root::SIGSTORE_PRODUCTION_TRUSTED_ROOT).unwrap();
-        let anchors = crate::Verifier::new(&trusted_root).unwrap().fulcio_anchors;
+        let anchors = crate::Verifier::new(&trusted_root)
+            .unwrap()
+            .fulcio_authorities;
         let bundle = Bundle::from_json(include_str!(
             "../../test_data/bundles/conda-attestation.sigstore.json"
         ))
         .unwrap();
-        let leaf =
-            sigstore_crypto::parse_certificate_info(bundle.signing_certificate().unwrap()).unwrap();
-        let chain =
-            SigningCertificateChain::from_material(&bundle.verification_material.content).unwrap();
+        let cert = bundle.signing_certificate().unwrap();
+        let leaf = sigstore_crypto::parse_certificate_info(cert).unwrap();
         let second = jiff::SignedDuration::from_secs(1);
 
-        verify_certificate_chain(chain, leaf.not_before, &anchors).unwrap();
+        verify_certificate_chain(cert, leaf.not_before, &anchors).unwrap();
 
         let late = leaf.not_after + second;
-        match verify_certificate_chain(chain, late, &anchors) {
+        match verify_certificate_chain(cert, late, &anchors) {
             Err(Error::Certificate(CertificateError::Expired { time, not_after })) => {
                 assert_eq!((time, not_after), (late, leaf.not_after));
             }
@@ -440,7 +495,7 @@ mod tests {
         }
 
         let early = leaf.not_before - second;
-        match verify_certificate_chain(chain, early, &anchors) {
+        match verify_certificate_chain(cert, early, &anchors) {
             Err(Error::Certificate(CertificateError::NotYetValid { time, not_before })) => {
                 assert_eq!((time, not_before), (early, leaf.not_before));
             }
@@ -507,7 +562,6 @@ mod tests {
             "../../test_data/sct-multi-intermediate/staging_bundle.sigstore.json"
         ))
         .expect("failed to parse staging bundle");
-        let material = &bundle.verification_material.content;
 
         // Sanity check: the trusted root really does contain two Fulcio
         // intermediates that share the same subject name, which is the
@@ -534,17 +588,182 @@ mod tests {
         // verification uses it. Before the fix, SCT verification returned
         // Err("SCT signature verification failed: ... signature invalid").
         let verifier = crate::Verifier::new(&trusted_root).unwrap();
-        let chain = SigningCertificateChain::from_material(material)
+        let leaf = bundle
+            .signing_certificate()
             .expect("fixture must have a signing certificate");
         let issuer_spki =
-            verify_certificate_chain(chain, validation_time, &verifier.fulcio_anchors)
+            verify_certificate_chain(leaf, validation_time, &verifier.fulcio_authorities)
                 .expect("certificate chain should verify against the staging root");
-        super::super::sct::verify_sct(
-            chain.leaf.as_bytes(),
-            issuer_spki.as_bytes(),
-            &verifier.ct_keys,
-        )
-        .expect("SCT verification should succeed once the correct issuer is selected");
+        super::super::sct::verify_sct(leaf.as_bytes(), issuer_spki.as_bytes(), &verifier.ct_keys)
+            .expect("SCT verification should succeed once the correct issuer is selected");
+    }
+
+    /// Certificate chain verification against synthetic trusted roots, using
+    /// the PKI in `test_data/chain/pki.json` (certificate name to base64 DER).
+    mod certificate_chain {
+        use super::*;
+        use serde_json::{json, Value};
+
+        const PKI: &str = include_str!("../../test_data/chain/pki.json");
+        const START: &str = "2025-01-01T00:00:00Z";
+        /// Also the notAfter of `expired_ca` and `expired_root`.
+        const CUTOFF: &str = "2026-01-01T00:00:00Z";
+        const BEFORE: &str = "2025-06-01T00:00:00Z";
+        const AFTER: &str = "2026-06-01T00:00:00Z";
+
+        fn der(name: &str) -> Vec<u8> {
+            use base64::Engine;
+            let pki: Value = serde_json::from_str(PKI).unwrap();
+            let b64 = pki[name]
+                .as_str()
+                .unwrap_or_else(|| panic!("no certificate {name} in the fixture PKI"));
+            base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .unwrap()
+        }
+
+        fn spki(name: &str) -> Vec<u8> {
+            use x509_cert::der::{Decode, Encode};
+            x509_cert::Certificate::from_der(&der(name))
+                .unwrap()
+                .tbs_certificate
+                .subject_public_key_info
+                .to_der()
+                .unwrap()
+        }
+
+        /// Verify `leaf` at `time` against a trusted root with the given
+        /// Fulcio entries (`certChain`, `validFor`).
+        fn verify(entries: &[(&[&str], Value)], leaf: &str, time: &str) -> Result<DerPublicKey> {
+            use base64::Engine;
+            let authorities: Vec<Value> = entries
+                .iter()
+                .map(|(chain, valid_for)| {
+                    let certificates: Vec<Value> = chain
+                        .iter()
+                        .map(|name| {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(der(name));
+                            json!({ "rawBytes": b64 })
+                        })
+                        .collect();
+                    json!({
+                        "subject": {},
+                        "uri": "https://ca.test",
+                        "certChain": { "certificates": certificates },
+                        "validFor": valid_for,
+                    })
+                })
+                .collect();
+            let trusted_root = json!({
+                "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
+                "certificateAuthorities": authorities,
+            });
+            let verifier =
+                crate::Verifier::new(&TrustedRoot::from_json(&trusted_root.to_string()).unwrap())
+                    .unwrap();
+            verify_certificate_chain(
+                &DerCertificate::new(der(leaf)),
+                time.parse().unwrap(),
+                &verifier.fulcio_authorities,
+            )
+        }
+
+        fn open() -> Value {
+            json!({ "start": START })
+        }
+
+        fn assert_rejected(result: Result<DerPublicKey>, reason: &str) {
+            match result {
+                Ok(_) => panic!("expected rejection ({reason})"),
+                Err(e) => assert!(
+                    e.to_string().contains(reason),
+                    "expected rejection containing {reason:?}, got: {e}"
+                ),
+            }
+        }
+
+        /// `old_ca` and `new_ca` share a subject and the root.
+        #[test]
+        fn binds_window_to_its_entry() {
+            let entries = [
+                (
+                    &["old_ca", "root"][..],
+                    json!({ "start": START, "end": CUTOFF }),
+                ),
+                (&["new_ca", "root"][..], json!({ "start": CUTOFF })),
+            ];
+            verify(&entries, "old_leaf", BEFORE).unwrap();
+            assert_rejected(
+                verify(&entries, "old_leaf", AFTER),
+                "certificate chain validation failed",
+            );
+        }
+
+        /// `middle` has no EKU extension.
+        #[test]
+        fn accepts_leaf_issued_by_any_certificate_of_chain() {
+            let entries = [(&["mid_ca", "middle", "root"][..], open())];
+            for (leaf, issuer) in [
+                ("mid_leaf", "mid_ca"),
+                ("middle_leaf", "middle"),
+                ("root_leaf", "root"),
+            ] {
+                let issuer_spki = verify(&entries, leaf, AFTER)
+                    .unwrap_or_else(|e| panic!("{leaf} should verify: {e}"));
+                assert_eq!(issuer_spki.as_bytes(), spki(issuer), "issuer of {leaf}");
+            }
+        }
+
+        #[test]
+        fn rejects_path_length_violation() {
+            let entries = [(&["sub_ca", "new_ca", "root"][..], open())];
+            assert_rejected(
+                verify(&entries, "sub_leaf", AFTER),
+                "PathLenConstraintViolated",
+            );
+        }
+
+        #[test]
+        fn rejects_intermediate_outside_its_validity() {
+            let entries = [(&["expired_ca", "root"][..], open())];
+            verify(&entries, "expired_ca_leaf", BEFORE).unwrap();
+            assert_rejected(
+                verify(&entries, "expired_ca_leaf", AFTER),
+                &format!("not after {CUTOFF}"),
+            );
+        }
+
+        #[test]
+        fn rejects_anchor_outside_its_validity() {
+            let entries = [(&["expired_root"][..], open())];
+            verify(&entries, "expired_root_leaf", BEFORE).unwrap();
+            assert_rejected(
+                verify(&entries, "expired_root_leaf", AFTER),
+                "no trusted certificate authority is valid",
+            );
+        }
+
+        #[test]
+        fn requires_code_signing_eku() {
+            let entries = [(&["new_ca", "root"][..], open())];
+            assert_rejected(
+                verify(&entries, "new_leaf_no_eku", AFTER),
+                "has no extended key usage",
+            );
+        }
+
+        #[test]
+        fn requires_digital_signature_key_usage() {
+            let entries = [(&["new_ca", "root"][..], open())];
+            assert_rejected(
+                verify(&entries, "new_leaf_key_agreement", AFTER),
+                "key usage lacks digitalSignature",
+            );
+            assert_rejected(
+                verify(&entries, "new_leaf_no_key_usage", AFTER),
+                "has no key usage",
+            );
+        }
     }
 
     /// Tests for TOB-SIGSTORE-11: an RFC 3161 timestamp must be temporally
