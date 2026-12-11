@@ -308,8 +308,7 @@ pub fn validate_certificate_time(
 /// authority's `validFor` window and every certificate on the path must be
 /// valid at the given authenticated signing time. The certificate may be issued
 /// by any certificate of the authority's chain, and must have the CODE_SIGNING
-/// extended key usage and, if it has a key usage extension, the
-/// digitalSignature key usage.
+/// extended key usage and the digitalSignature key usage.
 ///
 /// On success, returns the SubjectPublicKeyInfo of the leaf's direct issuer
 /// taken from the *verified* path. This is the canonical source for the issuer
@@ -395,10 +394,15 @@ fn check_signing_certificate_usage(leaf: &DerCertificate) -> Result<()> {
         ));
     }
 
-    let key_usage = tbs
+    let Some((_, key_usage)) = tbs
         .get::<X509KeyUsage>()
-        .map_err(|e| Error::cert_malformed(format!("invalid key usage: {e}")))?;
-    if key_usage.is_some_and(|(_, key_usage)| !key_usage.digital_signature()) {
+        .map_err(|e| Error::cert_malformed(format!("invalid key usage: {e}")))?
+    else {
+        return Err(Error::cert_chain_invalid(
+            "signing certificate has no key usage".to_owned(),
+        ));
+    };
+    if !key_usage.digital_signature() {
         return Err(Error::cert_chain_invalid(
             "signing certificate key usage lacks digitalSignature".into(),
         ));
@@ -745,13 +749,16 @@ mod tests {
         }
 
         #[test]
-        fn requires_digital_signature_key_usage_if_present() {
+        fn requires_digital_signature_key_usage() {
             let entries = [(&["new_ca", "root"][..], open())];
             assert_rejected(
                 verify(&entries, "new_leaf_key_agreement", AFTER),
                 "key usage lacks digitalSignature",
             );
-            verify(&entries, "new_leaf_no_key_usage", AFTER).unwrap();
+            assert_rejected(
+                verify(&entries, "new_leaf_no_key_usage", AFTER),
+                "has no key usage",
+            );
         }
     }
 
