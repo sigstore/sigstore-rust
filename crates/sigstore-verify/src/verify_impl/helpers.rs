@@ -381,12 +381,17 @@ fn check_signing_certificate_usage(leaf: &DerCertificate) -> Result<()> {
     })?;
     let tbs = &cert.tbs_certificate;
 
-    let eku = tbs
+    let Some((_, eku)) = tbs
         .get::<ExtendedKeyUsage>()
-        .map_err(|e| Error::cert_malformed(format!("invalid extended key usage: {e}")))?;
-    if !eku.is_some_and(|(_, eku)| eku.0.contains(&ID_KP_CODE_SIGNING)) {
+        .map_err(|e| Error::cert_malformed(format!("invalid extended key usage: {e}")))?
+    else {
         return Err(Error::cert_chain_invalid(
-            "signing certificate lacks the CODE_SIGNING extended key usage".into(),
+            "signing certificate has no extended key usage".to_owned(),
+        ));
+    };
+    if !eku.0.contains(&ID_KP_CODE_SIGNING) {
+        return Err(Error::cert_chain_invalid(
+            "signing certificate lacks the CODE_SIGNING extended key usage".to_owned(),
         ));
     }
 
@@ -735,7 +740,7 @@ mod tests {
             let entries = [(&["new_ca", "root"][..], open())];
             assert_rejected(
                 verify(&entries, "new_leaf_no_eku", AFTER),
-                "lacks the CODE_SIGNING extended key usage",
+                "has no extended key usage",
             );
         }
 
