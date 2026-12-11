@@ -34,13 +34,12 @@ impl FulcioAuthority {
         })?;
         let anchor = anchor.raw_bytes.as_bytes();
         let validity = x509_cert::Certificate::from_der(anchor)
-            .map_err(|e| Error::InvalidTrustRoot(format!("invalid trusted certificate: {e}")))?
+            .map_err(|e| Error::TrustedCertificate(Box::new(e)))?
             .tbs_certificate
             .validity;
         let timestamp = |time: x509_cert::time::Time| {
-            jiff::Timestamp::try_from(time.to_system_time()).map_err(|e| {
-                Error::InvalidTrustRoot(format!("invalid trusted certificate validity: {e}"))
-            })
+            jiff::Timestamp::try_from(time.to_system_time())
+                .map_err(|e| Error::TrustedCertificate(Box::new(e)))
         };
         Ok(Self {
             anchor: webpki::anchor_from_trusted_cert(&CertificateDer::from(anchor))
