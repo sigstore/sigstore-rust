@@ -51,8 +51,13 @@ impl FulcioAuthority {
             ),
             intermediates: intermediates
                 .iter()
-                .map(|cert| CertificateDer::from(cert.raw_bytes.as_bytes().to_vec()))
-                .collect(),
+                .map(|cert| {
+                    let der = CertificateDer::from(cert.raw_bytes.as_bytes().to_vec());
+                    webpki::anchor_from_trusted_cert(&der)
+                        .map_err(|e| Error::TrustedCertificate(Box::new(e)))?;
+                    Ok(der)
+                })
+                .collect::<Result<_>>()?,
             valid_for,
         })
     }

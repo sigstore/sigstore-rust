@@ -500,33 +500,25 @@ impl Verifier {
         .into_iter()
         .map(|scheme| Ok((scheme, trusted_root.ctfe_keys(scheme)?)))
         .collect::<Result<_>>()?;
-        let mut fulcio_authorities = Vec::new();
-        let authorities = trusted_root
+        let fulcio_authorities = trusted_root
             .certificate_authorities
             .iter()
-            .map(|ca| (true, &ca.cert_chain, ca.valid_for))
-            .chain(
-                trusted_root
-                    .timestamp_authorities
-                    .iter()
-                    .map(|tsa| (false, &tsa.cert_chain, tsa.valid_for)),
-            );
-        for (is_fulcio, chain, window) in authorities {
-            validate_trust_window(window)?;
-            if chain.certificates.is_empty() {
+            .map(|ca| {
+                validate_trust_window(ca.valid_for)?;
+                crate::verify_impl::helpers::FulcioAuthority::new(&ca.cert_chain, ca.valid_for)
+            })
+            .collect::<Result<_>>()?;
+        for tsa in &trusted_root.timestamp_authorities {
+            validate_trust_window(tsa.valid_for)?;
+            if tsa.cert_chain.certificates.is_empty() {
                 return Err(Error::InvalidTrustRoot(
                     "trusted authority has an empty certificate chain".into(),
                 ));
             }
-            for cert in &chain.certificates {
+            for cert in &tsa.cert_chain.certificates {
                 let der = rustls_pki_types::CertificateDer::from(cert.raw_bytes.as_bytes());
                 webpki::anchor_from_trusted_cert(&der)
                     .map_err(|e| Error::TrustedCertificate(Box::new(e)))?;
-            }
-            if is_fulcio {
-                fulcio_authorities.push(crate::verify_impl::helpers::FulcioAuthority::new(
-                    chain, window,
-                )?);
             }
         }
         Ok(Self {
