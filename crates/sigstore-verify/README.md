@@ -59,6 +59,13 @@ read-only accessors. `identity()` and `issuer()` are certificate claims;
 `verified_timestamps()` excludes unsigned time hints. Relaxed policies must not
 be treated as equivalent to full certificate and log verification.
 
+Legacy v0.1 verification accepts a signed inclusion promise (SET) alone.
+`tlog_verified()` returns true only for verified inclusion proofs and signed
+checkpoints covering every entry. Inspect `transparency_evidence()` for the
+evidence per entry, in bundle order. It is empty when log checks are skipped.
+Call `.require_inclusion_proof()` on either policy to require proof for every
+entry regardless of bundle version.
+
 ## Authorization
 
 `VerificationPolicy` has no default. Prefer `VerificationPolicy::new(identity, issuer)`
