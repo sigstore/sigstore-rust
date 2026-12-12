@@ -32,6 +32,18 @@ pub enum Error {
     #[error("invalid in-toto statement: {0}")]
     InvalidStatement(#[source] serde_json::Error),
 
+    /// The leaf certificate does not contain the ephemeral signing key.
+    #[error("Fulcio certificate does not match the signing key")]
+    CertificateKeyMismatch,
+
+    /// The token subject recorded in the certificate differs from the request.
+    #[error("Fulcio certificate does not match the token subject")]
+    CertificateSubjectMismatch,
+
+    /// Verification of the configured trust material or signed bundle failed.
+    #[error("signing response verification failed: {0}")]
+    Verification(#[from] sigstore_verify::Error),
+
     /// Types error
     #[error("types error: {0}")]
     Types(#[from] sigstore_types::Error),

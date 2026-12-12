@@ -82,10 +82,27 @@ let context = SigningContext::from_embedded(SigstoreInstance::PublicGood)?;
 let services = SigningServices::new("https://fulcio.example", "https://rekor.example")
     .with_tsa_url("https://tsa.example/api/v1/timestamp")
     .with_oidc_url("https://oidc.example/auth");
-let context = SigningContext::new(services)
+let root = sigstore_sign::trust_root::TrustedRoot::from_file("trusted_root.json")?;
+let context = SigningContext::new(services, &root)?
     // Timeouts, proxies and TLS settings are configured on the HTTP client
     .with_http_client(reqwest::Client::builder().build()?);
 ```
+
+### Verifying service responses
+
+Signing checks the Fulcio certificate's key against the ephemeral key before
+submission to Rekor. Before returning a bundle it verifies the signature,
+certificate chain, SCT, configured transparency log evidence and any RFC 3161
+timestamps against the instance's trusted root. It checks the token issuer
+(the upstream connector for federated tokens), email or GitHub Actions
+workflow identity when available, and the token subject extension when present.
+Applications still need their own authorization policy when consuming a bundle.
+
+For explicit services, migrate to `SigningContext::new(services, &root)?`.
+The TUF and embedded constructors load the matching root automatically.
+Signing a statement requires at least one SHA-256 or SHA-512 subject digest.
+The signer authenticates the supplied statement without reading its subjects'
+files. A verifier consuming the attestation must check the actual artifact.
 
 ### Signing without a transparency log
 
@@ -93,7 +110,7 @@ GitHub's artifact attestation instance, which `actions/attest` uses for
 private and internal repositories, runs no transparency log so that nothing
 about the repository is published. It also publishes no signing config
 through TUF, so `SigningContext::for_instance(SigstoreInstance::GitHub)`
-uses the crate's embedded signing config without contacting TUF. Its Fulcio
+uses the embedded signing config and fetches the trusted root through TUF. Its Fulcio
 only accepts GitHub Actions identity tokens.
 
 ```rust
@@ -110,7 +127,8 @@ let services = SigningServices::without_transparency_log(
 ```
 
 Bundles signed this way carry an RFC 3161 timestamp as the only evidence of
-when the signature was made, and no log entry. Verifiers must trust the
+when the signature was made, and no log entry. Signing with logless services
+and a root with no CT logs also skips SCT verification. Verifiers must trust the
 instance's TSA and opt in to accepting such bundles, for example with
 `sigstore_verify::VerificationPolicy::skip_tlog_unsafe`. A signing config
 fetched through TUF is never used without a log: `from_signing_config`

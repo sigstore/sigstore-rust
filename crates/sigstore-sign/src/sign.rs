@@ -3,6 +3,7 @@
 //! This module provides the main entry point for signing artifacts with Sigstore.
 
 use crate::error::{ConfigError, Error, Result, Service};
+use crate::verification::{check_certificate, statement_digest, ResponseVerifier};
 use futures_io::AsyncRead;
 use sigstore_bundle::BundleV03;
 use sigstore_crypto::{
@@ -15,6 +16,7 @@ use sigstore_rekor::{
     DsseEntry, HashedRekord, HashedRekordV2, RekorApiVersion, RekorClient, RekorV2Client,
     RekorV2KeyDetails,
 };
+use sigstore_trust_root::TrustedRoot;
 use sigstore_trust_root::{ServiceSelector, SigningConfig as TufSigningConfig, SigstoreInstance};
 use sigstore_tsa::TimestampClient;
 use sigstore_types::{
@@ -22,6 +24,7 @@ use sigstore_types::{
     KindVersion, PayloadBytes, Sha256Hash, SignatureBytes, Statement, Subject, TimestampToken,
     TransparencyLogEntry,
 };
+use std::sync::Arc;
 
 /// Start hashing a DSSE PAE without materializing the PAE in memory.
 fn dsse_pae_hasher(payload_type: &str, payload_len: usize) -> Sha256Hasher {
@@ -410,17 +413,21 @@ fn to_bundle_entry(
 /// ```
 #[derive(Debug, Clone)]
 pub struct SigningContext {
+    verifier: Arc<ResponseVerifier>,
     services: SigningServices,
     http_client: Option<reqwest::Client>,
 }
 
 impl SigningContext {
-    /// Sign with explicitly chosen services.
-    pub fn new(services: SigningServices) -> Self {
-        Self {
+    /// Sign with explicit services and verify their responses against this root.
+    /// No transparency log entry is required for services configured without
+    /// Rekor. In that case, a root with no CT logs also disables SCT checks.
+    pub fn new(services: SigningServices, root: &TrustedRoot) -> Result<Self> {
+        Ok(Self {
+            verifier: Arc::new(ResponseVerifier::new(root, services.rekor.is_some())?),
             services,
             http_client: None,
-        }
+        })
     }
 
     /// Sign with a well-known instance, using its current signing config
@@ -428,11 +435,12 @@ impl SigningContext {
     ///
     /// An instance that publishes no signing config through TUF, such as
     /// [`SigstoreInstance::GitHub`], uses its embedded signing config
-    /// ([`SigningServices::from_embedded`]) without contacting TUF.
+    /// ([`SigningServices::from_embedded`]) and fetches its trusted root through TUF.
     #[cfg(feature = "tuf")]
     pub async fn for_instance(instance: SigstoreInstance) -> Result<Self> {
         if !instance.publishes_signing_config() {
-            return Self::from_embedded(instance);
+            let root = TrustedRoot::from_tuf(instance.tuf_config()).await?;
+            return Self::new(SigningServices::from_embedded(instance)?, &root);
         }
         Self::from_tuf(instance.tuf_config()).await
     }
@@ -454,16 +462,20 @@ impl SigningContext {
     /// ([`TufConfig::with_http_client`](sigstore_trust_root::TufConfig::with_http_client)).
     #[cfg(feature = "tuf")]
     pub async fn from_tuf(config: sigstore_trust_root::TufConfig) -> Result<Self> {
-        let signing_config = TufSigningConfig::from_tuf(config).await?;
-        Ok(Self::new(SigningServices::from_signing_config(
-            &signing_config,
-        )?))
+        let (root, signing_config) = sigstore_trust_root::fetch_trust_material(config).await?;
+        Self::new(
+            SigningServices::from_signing_config(&signing_config)?,
+            &root,
+        )
     }
 
-    /// Sign with a well-known instance's embedded signing config snapshot,
+    /// Use a well-known instance's embedded signing config and trusted root,
     /// without network access to TUF. See [`SigningServices::from_embedded`].
     pub fn from_embedded(instance: SigstoreInstance) -> Result<Self> {
-        Ok(Self::new(SigningServices::from_embedded(instance)?))
+        Self::new(
+            SigningServices::from_embedded(instance)?,
+            &instance.embedded_trusted_root()?,
+        )
     }
 
     /// Talk to Fulcio, Rekor, the TSA and the OIDC provider through a
@@ -484,6 +496,7 @@ impl SigningContext {
     /// [`IdentityToken::detect_ambient`](sigstore_oidc::IdentityToken::detect_ambient)).
     pub fn signer(&self, identity_token: IdentityToken) -> Signer {
         Signer {
+            verifier: Arc::clone(&self.verifier),
             identity_token,
             signing_scheme: self.services.signing_scheme,
             fulcio_url: self.services.fulcio_url.clone(),
@@ -519,6 +532,7 @@ impl SigningContext {
 /// Its `Debug` output does not include the identity token.
 #[derive(Debug, Clone)]
 pub struct Signer {
+    verifier: Arc<ResponseVerifier>,
     identity_token: IdentityToken,
     signing_scheme: SigningScheme,
     fulcio_url: String,
@@ -688,7 +702,11 @@ impl Signer {
             bundle = bundle.with_rfc3161_timestamp(ts);
         }
 
-        Ok(bundle.into_bundle())
+        self.verifier.finish(
+            bundle.into_bundle(),
+            artifact_hash.into(),
+            &self.identity_token,
+        )
     }
 
     /// Generate an ephemeral key pair based on the configured signing scheme
@@ -710,7 +728,9 @@ impl Signer {
             .await?;
 
         // Get the leaf certificate (v0.3 bundles use single cert, not chain)
-        Ok(cert_response.leaf_certificate().clone())
+        let leaf = cert_response.leaf_certificate();
+        check_certificate(leaf, &key_pair.public_key_der()?, &self.identity_token)?;
+        Ok(leaf.clone())
     }
 
     /// Create a Rekor entry for the signed artifact
@@ -798,6 +818,10 @@ impl Signer {
     /// The given bytes are used as-is as the in-toto statement: caller is responsible
     /// for the content of the statement.
     ///
+    /// The statement must include a SHA-256 or SHA-512 subject digest.
+    /// Verification checks the signed statement and service responses without
+    /// reading any subject files.
+    ///
     /// # Executor behavior
     ///
     /// The DSSE pre-authentication encoding (PAE) of the statement is hashed
@@ -809,7 +833,10 @@ impl Signer {
     pub async fn sign_raw_statement(&self, statement_bytes: &[u8]) -> Result<Bundle> {
         self.validate_configuration()?;
         // Reject an invalid statement before asking Fulcio for a certificate.
-        serde_json::from_slice::<Statement>(statement_bytes).map_err(Error::InvalidStatement)?;
+        let subject_digest = statement_digest(
+            &serde_json::from_slice::<Statement>(statement_bytes)
+                .map_err(Error::InvalidStatement)?,
+        )?;
 
         // Generate ephemeral key, get a signing certificate for it
         let key_pair = self.generate_ephemeral_keypair()?;
@@ -854,7 +881,8 @@ impl Signer {
             bundle = bundle.with_rfc3161_timestamp(ts);
         }
 
-        Ok(bundle.into_bundle())
+        self.verifier
+            .finish(bundle.into_bundle(), subject_digest, &self.identity_token)
     }
 
     /// Create a DSSE Rekor entry
@@ -1284,7 +1312,7 @@ mod tests {
         let mut config =
             SigningServices::without_transparency_log("http://127.0.0.1:1", "http://127.0.0.1:1");
         config.tsa_url = None;
-        let signer = SigningContext::new(config).signer(test_token());
+        let signer = test_context(config).signer(test_token());
         let error = signer.sign(b"artifact".as_slice()).await.unwrap_err();
         assert!(
             matches!(
@@ -1380,7 +1408,7 @@ mod tests {
             signing_scheme: SigningScheme::Ed25519,
             ..SigningServices::new("https://fulcio.example", "https://rekor.example")
         };
-        let signer = SigningContext::new(config).signer(IdentityToken::from_jwt(&jwt).unwrap());
+        let signer = test_context(config).signer(IdentityToken::from_jwt(&jwt).unwrap());
         let mut reader = std::io::Cursor::new(b"do not read");
         let error = signer.sign_reader(&mut reader).await.unwrap_err();
         assert!(
@@ -1403,15 +1431,25 @@ mod tests {
         );
         // Nothing listens here: reaching Fulcio would fail with Error::Fulcio.
         let config = SigningServices::new("http://127.0.0.1:1", "http://127.0.0.1:1");
-        let signer = SigningContext::new(config).signer(IdentityToken::from_jwt(&jwt).unwrap());
+        let signer = test_context(config).signer(IdentityToken::from_jwt(&jwt).unwrap());
         let error = signer.sign_raw_statement(b"not json").await.unwrap_err();
         assert!(matches!(error, Error::InvalidStatement(_)), "{error}");
+        let no_subject = br#"{"_type":"https://in-toto.io/Statement/v1","subject":[],"predicateType":"https://example.com/v1","predicate":{}}"#;
+        let error = signer.sign_raw_statement(no_subject).await.unwrap_err();
+        assert!(matches!(error, Error::UnsupportedArtifact(_)), "{error}");
     }
 
     #[test]
     fn test_signing_context_creation() {
         let context = SigningContext::from_embedded(SigstoreInstance::PublicGood).unwrap();
         assert!(format!("{:?}", context.signer(test_token())).contains("Signer"));
+    }
+
+    fn test_context(config: SigningServices) -> SigningContext {
+        let root = SigstoreInstance::PublicGood
+            .embedded_trusted_root()
+            .unwrap();
+        SigningContext::new(config, &root).unwrap()
     }
 
     fn test_token() -> IdentityToken {
