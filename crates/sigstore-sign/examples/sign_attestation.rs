@@ -138,14 +138,14 @@ async fn main() {
     println!("  SHA256: {}", hex::encode(package_hash.as_bytes()));
 
     // Get signing config
-    let tuf_config = if staging {
+    let (root, tuf_config) = if staging {
         println!("  Using: staging infrastructure");
-        sigstore_trust_root::SigningConfig::staging()
+        sigstore_trust_root::fetch_trust_material(sigstore_trust_root::TufConfig::staging())
             .await
             .expect("Failed to fetch staging config via TUF")
     } else {
         println!("  Using: production infrastructure");
-        sigstore_trust_root::SigningConfig::production()
+        sigstore_trust_root::fetch_trust_material(sigstore_trust_root::TufConfig::production())
             .await
             .expect("Failed to fetch production config via TUF")
     };
@@ -191,7 +191,7 @@ async fn main() {
     );
 
     // Create signing context and sign
-    let context = SigningContext::new(config);
+    let context = SigningContext::new(config, &root).expect("Invalid trust material");
     let signer = context.signer(identity_token);
 
     println!("\nSigning attestation...");

@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 sigstore-types = { workspace = true }
+sigstore-verify = { workspace = true }
 sigstore-crypto = { workspace = true }
 sigstore-bundle = { workspace = true }
 sigstore-rekor = { workspace = true, features = ["client"] }
