@@ -36,6 +36,13 @@ pub enum CertificatePolicy {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogPolicy {
+    Skip,
+    BundleVersion,
+    RequireProof,
+}
+
 /// Policy for verifying managed-key bundles with a caller-supplied public key.
 ///
 /// Managed-key bundles carry a public key hint instead of a signing
@@ -46,16 +53,16 @@ pub enum CertificatePolicy {
 #[derive(Debug, Clone)]
 pub struct PublicKeyVerificationPolicy {
     public_key: sigstore_types::DerPublicKey,
-    verify_tlog: bool,
+    log_policy: LogPolicy,
 }
 
 impl PublicKeyVerificationPolicy {
-    /// Verify signatures made with `public_key`, including transparency log
-    /// inclusion.
+    /// Verify signatures made with `public_key`, including the log evidence
+    /// required by the bundle version (a promise suffices for v0.1).
     pub fn new(public_key: sigstore_types::DerPublicKey) -> Self {
         Self {
             public_key,
-            verify_tlog: true,
+            log_policy: LogPolicy::BundleVersion,
         }
     }
 
@@ -64,7 +71,7 @@ impl PublicKeyVerificationPolicy {
     /// WARNING: This accepts bundles without proof that the signature event
     /// was incorporated into the log. Log-entry consistency is still checked.
     pub fn skip_tlog_unsafe(mut self) -> Self {
-        self.verify_tlog = false;
+        self.log_policy = LogPolicy::Skip;
         self
     }
 
@@ -73,9 +80,16 @@ impl PublicKeyVerificationPolicy {
         &self.public_key
     }
 
-    /// Whether transparency log inclusion is verified.
+    /// Whether version-specific transparency log checks are enabled.
     pub fn verifies_tlog(&self) -> bool {
-        self.verify_tlog
+        self.log_policy != LogPolicy::Skip
+    }
+
+    /// Require a verified Merkle proof and signed checkpoint for every entry,
+    /// even for legacy v0.1 bundles. This also re-enables log verification.
+    pub fn require_inclusion_proof(mut self) -> Self {
+        self.log_policy = LogPolicy::RequireProof;
+        self
     }
 }
 
@@ -236,7 +250,7 @@ impl From<&SubjectAltName> for IdentityMatcher {
 pub struct VerificationPolicy {
     identity: Option<IdentityMatcher>,
     issuer: Option<String>,
-    verify_tlog: bool,
+    log_policy: LogPolicy,
     certificate: CertificatePolicy,
 }
 
@@ -259,7 +273,7 @@ impl VerificationPolicy {
         Self {
             identity: None,
             issuer: None,
-            verify_tlog: true,
+            log_policy: LogPolicy::BundleVersion,
             certificate: CertificatePolicy::Verify { verify_sct: true },
         }
     }
@@ -298,7 +312,7 @@ impl VerificationPolicy {
     /// log, such as bundles for GitHub's private-repository artifact
     /// attestations, or for testing.
     pub fn skip_tlog_unsafe(mut self) -> Self {
-        self.verify_tlog = false;
+        self.log_policy = LogPolicy::Skip;
         self
     }
 
@@ -335,15 +349,43 @@ impl VerificationPolicy {
         self.issuer.as_deref()
     }
 
-    /// Whether transparency log inclusion is verified; see
+    /// Whether version-specific transparency log checks are enabled; see
     /// [`Self::skip_tlog_unsafe`].
     pub fn verifies_tlog(&self) -> bool {
-        self.verify_tlog
+        self.log_policy != LogPolicy::Skip
+    }
+
+    /// Require a verified Merkle proof and signed checkpoint for every entry,
+    /// even for legacy v0.1 bundles. This also re-enables log verification.
+    pub fn require_inclusion_proof(mut self) -> Self {
+        self.log_policy = LogPolicy::RequireProof;
+        self
     }
 
     /// How the signing certificate (and its SCT) is verified.
     pub fn certificate(&self) -> &CertificatePolicy {
         &self.certificate
+    }
+}
+
+/// Evidence checked for one entry during transparency log verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TransparencyEvidence {
+    /// This entry carried neither a promise nor a proof.
+    None,
+    /// Only the signed entry timestamp (SET) was verified.
+    InclusionPromise,
+    /// A Merkle proof and signed checkpoint were verified.
+    InclusionProof,
+    /// Both the SET and the proof with its signed checkpoint were verified.
+    InclusionProofAndPromise,
+}
+
+impl TransparencyEvidence {
+    /// Whether this entry was proven to be included in the log.
+    pub fn has_inclusion_proof(self) -> bool {
+        matches!(self, Self::InclusionProof | Self::InclusionProofAndPromise)
     }
 }
 
@@ -368,7 +410,7 @@ pub struct VerificationResult {
     integrated_time: Option<jiff::Timestamp>,
     certificate_verified: bool,
     sct_verified: bool,
-    tlog_verified: bool,
+    transparency: Vec<TransparencyEvidence>,
     identity_policy_checked: bool,
     verified_timestamps: Vec<jiff::Timestamp>,
 }
@@ -383,7 +425,7 @@ impl VerificationResult {
             integrated_time: None,
             certificate_verified: false,
             sct_verified: false,
-            tlog_verified: false,
+            transparency: Vec::new(),
             identity_policy_checked: false,
             verified_timestamps: Vec::new(),
         }
@@ -411,7 +453,7 @@ impl VerificationResult {
     pub fn certificate(&self) -> Option<&sigstore_crypto::CertificateInfo> {
         self.certificate.as_ref()
     }
-    /// An authenticated Rekor v1 integrated time, if inclusion was verified.
+    /// An authenticated Rekor v1 integrated time, if log checks were enabled.
     pub fn integrated_time(&self) -> Option<jiff::Timestamp> {
         self.integrated_time
     }
@@ -423,9 +465,36 @@ impl VerificationResult {
     pub fn sct_verified(&self) -> bool {
         self.sct_verified
     }
-    /// Whether transparency-log inclusion and checkpoints were verified.
+    // Called only after every supplied proof, checkpoint and SET has verified.
+    fn record_transparency(&mut self, bundle: &Bundle) {
+        self.transparency = bundle
+            .verification_material
+            .tlog_entries
+            .iter()
+            .map(|entry| {
+                match (
+                    entry.inclusion_proof.is_some(),
+                    entry.inclusion_promise.is_some(),
+                ) {
+                    (true, true) => TransparencyEvidence::InclusionProofAndPromise,
+                    (true, false) => TransparencyEvidence::InclusionProof,
+                    (false, true) => TransparencyEvidence::InclusionPromise,
+                    (false, false) => TransparencyEvidence::None,
+                }
+            })
+            .collect();
+    }
+
+    /// Evidence in bundle entry order. Empty when log verification was skipped,
+    /// even if a SET was authenticated separately to establish signing time.
+    pub fn transparency_evidence(&self) -> &[TransparencyEvidence] {
+        &self.transparency
+    }
+
+    /// Whether at least one entry was checked and every entry had a verified
+    /// inclusion proof and signed checkpoint. A v0.1 promise alone returns false.
     pub fn tlog_verified(&self) -> bool {
-        self.tlog_verified
+        !self.transparency.is_empty() && self.transparency.iter().all(|e| e.has_inclusion_proof())
     }
     /// Whether an identity and/or issuer constraint was matched.
     ///
@@ -802,7 +871,7 @@ impl Verifier {
         // (5): Verify the inclusion promise for the log entry, if present.
         // (6): Verify the timely insertion of the log entry against the validity
         //      period for the signing certificate.
-        if policy.verify_tlog {
+        if policy.verifies_tlog() {
             let integrated_time = crate::verify_impl::tlog::verify_tlog_entries(
                 bundle,
                 &self.rekor_keys,
@@ -811,7 +880,7 @@ impl Verifier {
                 cert_info.not_after,
             )?;
 
-            result.tlog_verified = true;
+            result.record_transparency(bundle);
             if let Some(time) = integrated_time {
                 result.integrated_time = Some(time);
             }
@@ -832,7 +901,7 @@ impl Verifier {
             verify_message_digest_binding(msg_sig, &artifact)?;
 
             // Cryptographically verify the signature over the artifact. This runs
-            // regardless of `policy.verify_tlog` so the signature is always checked;
+            // regardless of `policy.verifies_tlog()` so the signature is always checked;
             // the transparency-log path (step 8) performs an equivalent check when
             // enabled, but must not be the only place verification happens.
             verify_signature_over_artifact(
@@ -846,7 +915,7 @@ impl Verifier {
         // (8): Verify the transparency log entry's consistency against the other
         //      materials, to prevent variants of CVE-2022-36056.
         //
-        //      This runs regardless of `policy.verify_tlog`. It needs no trusted
+        //      This runs regardless of `policy.verifies_tlog()`. It needs no trusted
         //      root and performs no log cryptography - it only checks that each
         //      entry's body describes *this* bundle. Skipping it would let an
         //      entry belonging to an unrelated signature ride along in the
@@ -870,7 +939,7 @@ impl Verifier {
 
         // Verify transparency log entries (Merkle inclusion proofs, checkpoints,
         // SETs) without certificate time validation.
-        if policy.verify_tlog {
+        if policy.verifies_tlog() {
             for entry in &bundle.verification_material.tlog_entries {
                 crate::verify_impl::tlog::verify_entry_inclusion(
                     entry,
@@ -896,7 +965,7 @@ impl Verifier {
                     }
                 }
             }
-            result.tlog_verified = true;
+            result.record_transparency(bundle);
         }
 
         // RFC 3161 timestamps are optional for managed keys, but a timestamp
@@ -1027,7 +1096,7 @@ fn verify_signature_over_artifact(
 /// using the signing certificate's public key.
 ///
 /// This is intentionally independent of transparency-log verification. Without
-/// it, a `MessageSignature` bundle verified with `policy.verify_tlog == false`
+/// it, a `MessageSignature` bundle verified with `policy.verifies_tlog() == false`
 /// would only have its `messageDigest` compared against the artifact and its
 /// signature would never be cryptographically checked. The signature hash is
 /// resolved from the certificate's key algorithm plus the bundle's declared
@@ -1079,11 +1148,17 @@ fn signing_scheme_for_bundle(
     }
 }
 
-fn validate_structure(bundle: &Bundle, verify_tlog: bool) -> Result<()> {
+fn validate_structure(bundle: &Bundle, policy: LogPolicy) -> Result<()> {
+    let entries = &bundle.verification_material.tlog_entries;
+    if policy == LogPolicy::RequireProof
+        && (entries.is_empty() || entries.iter().any(|e| e.inclusion_proof.is_none()))
+    {
+        return Err(sigstore_bundle::Error::MissingInclusionProof(bundle.media_type()).into());
+    }
     validate_bundle_with_options(
         bundle,
         &ValidationOptions::new()
-            .with_require_inclusion_proof(verify_tlog)
+            .with_require_inclusion_proof(policy != LogPolicy::Skip)
             .with_require_timestamp(false),
     )
     .map_err(Error::Bundle)
@@ -1093,7 +1168,7 @@ fn prepare_certificate(
     bundle: &Bundle,
     policy: &VerificationPolicy,
 ) -> Result<sigstore_crypto::CertificateInfo> {
-    validate_structure(bundle, policy.verify_tlog)?;
+    validate_structure(bundle, policy.log_policy)?;
     let cert = bundle
         .signing_certificate()
         .ok_or_else(|| Error::InvalidBundle("bundle has no signing certificate".into()))?;
@@ -1113,7 +1188,7 @@ fn prepare_public_key(
             "bundle contains a certificate but public-key verification was requested".into(),
         ));
     }
-    validate_structure(bundle, policy.verify_tlog)?;
+    validate_structure(bundle, policy.log_policy)?;
     signing_scheme_for_bundle(KeyAlgorithm::from_spki(&policy.public_key)?, bundle)
 }
 
@@ -1196,14 +1271,14 @@ mod tests {
     fn public_key_policy_defaults_to_tlog_verification() {
         let key = sigstore_types::DerPublicKey::new(Vec::new());
         let policy = PublicKeyVerificationPolicy::new(key);
-        assert!(policy.verify_tlog);
-        assert!(!policy.skip_tlog_unsafe().verify_tlog);
+        assert!(policy.verifies_tlog());
+        assert!(!policy.skip_tlog_unsafe().verifies_tlog());
     }
 
     #[test]
     fn test_verification_policy_default() {
         let policy = VerificationPolicy::any_identity();
-        assert!(policy.verify_tlog);
+        assert!(policy.verifies_tlog());
         assert_eq!(
             policy.certificate,
             CertificatePolicy::Verify { verify_sct: true }
