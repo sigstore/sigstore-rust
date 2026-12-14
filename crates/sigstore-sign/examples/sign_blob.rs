@@ -155,7 +155,7 @@ async fn main() {
     }
 
     // Create signing context with appropriate API version
-    let tuf_config = if let Some(ref url) = instance {
+    let (root, tuf_config) = if let Some(ref url) = instance {
         println!("  Using: custom instance ({})", url);
         let bootstrap = fs::read(tuf_root_path.as_ref().unwrap()).unwrap_or_else(|e| {
             eprintln!("Error reading trusted TUF bootstrap: {e}");
@@ -165,7 +165,7 @@ async fn main() {
             url,
             sigstore_trust_root::tuf::TufBootstrap::trusted(bootstrap),
         );
-        sigstore_trust_root::SigningConfig::from_tuf(config)
+        sigstore_trust_root::fetch_trust_material(config)
             .await
             .unwrap_or_else(|e| {
                 eprintln!("Failed to fetch custom config via TUF: {}", e);
@@ -173,12 +173,12 @@ async fn main() {
             })
     } else if staging {
         println!("  Using: staging instance");
-        sigstore_trust_root::SigningConfig::staging()
+        sigstore_trust_root::fetch_trust_material(sigstore_trust_root::TufConfig::staging())
             .await
             .expect("Failed to fetch staging config via TUF")
     } else {
         println!("  Using: production instance");
-        sigstore_trust_root::SigningConfig::production()
+        sigstore_trust_root::fetch_trust_material(sigstore_trust_root::TufConfig::production())
             .await
             .expect("Failed to fetch production config via TUF")
     };
@@ -232,7 +232,7 @@ async fn main() {
     }
     println!("  Issuer: {}", identity_token.issuer());
 
-    let context = SigningContext::new(config);
+    let context = SigningContext::new(config, &root).expect("Invalid trust material");
 
     // Create signer and sign
     let signer = context.signer(identity_token);

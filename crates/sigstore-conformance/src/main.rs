@@ -60,8 +60,8 @@ async fn sign_bundle(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let mut bundle_path: Option<String> = None;
     let mut artifact_path: Option<String> = None;
     let mut staging = false;
-    let mut _trusted_root: Option<String> = None;
-    let mut _signing_config: Option<String> = None;
+    let mut trusted_root_path: Option<String> = None;
+    let mut signing_config: Option<String> = None;
     let mut in_toto = false;
 
     let mut i = 0;
@@ -92,14 +92,14 @@ async fn sign_bundle(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
                 if i >= args.len() {
                     return Err("Missing value for --trusted-root".into());
                 }
-                _trusted_root = Some(args[i].clone());
+                trusted_root_path = Some(args[i].clone());
             }
             "--signing-config" => {
                 i += 1;
                 if i >= args.len() {
                     return Err("Missing value for --signing-config".into());
                 }
-                _signing_config = Some(args[i].clone());
+                signing_config = Some(args[i].clone());
             }
             arg if !arg.starts_with("--") => {
                 artifact_path = Some(arg.to_string());
@@ -115,16 +115,23 @@ async fn sign_bundle(args: &[String]) -> Result<(), Box<dyn std::error::Error>> 
     let bundle_path = bundle_path.ok_or("Missing required --bundle")?;
     let artifact_path = artifact_path.ok_or("Missing artifact path")?;
 
-    let signing_services = if let Some(config_path) = &_signing_config {
-        let tuf_config = TufSigningConfig::from_file(config_path)?;
-        SigningServices::from_signing_config(&tuf_config)?
-    } else if staging {
-        SigningServices::from_embedded(SigstoreInstance::Staging)?
+    let instance = if staging {
+        SigstoreInstance::Staging
     } else {
-        SigningServices::from_embedded(SigstoreInstance::PublicGood)?
+        SigstoreInstance::PublicGood
     };
-
-    let context = SigningContext::new(signing_services);
+    let signing_services = if let Some(config_path) = signing_config {
+        let config = TufSigningConfig::from_file(&config_path)?;
+        SigningServices::from_signing_config(&config)?
+    } else {
+        SigningServices::from_embedded(instance)?
+    };
+    let root = if let Some(path) = trusted_root_path {
+        TrustedRoot::from_file(&path)?
+    } else {
+        instance.embedded_trusted_root()?
+    };
+    let context = SigningContext::new(signing_services, &root)?;
     let identity_token = IdentityToken::from_jwt(&identity_token_str)?;
     let signer = context.signer(identity_token);
 

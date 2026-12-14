@@ -85,6 +85,9 @@ pub struct TokenClaims {
     /// Email verified
     #[serde(default)]
     pub email_verified: Option<bool>,
+    /// Workflow that ran the job, including the ref, for GitHub Actions tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_workflow_ref: Option<String>,
     /// Federated claims (for GitHub Actions, etc.)
     #[serde(default)]
     pub federated_claims: Option<FederatedClaims>,

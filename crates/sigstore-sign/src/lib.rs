@@ -28,6 +28,7 @@
 
 pub mod error;
 mod sign;
+mod verification;
 
 // Re-export core crates that users need
 pub use sigstore_bundle as bundle;

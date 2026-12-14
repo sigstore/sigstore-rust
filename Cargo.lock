@@ -2165,6 +2165,7 @@ dependencies = [
  "sigstore-trust-root",
  "sigstore-tsa",
  "sigstore-types",
+ "sigstore-verify",
  "thiserror",
  "tokio",
 ]
