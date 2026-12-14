@@ -8,7 +8,7 @@
 use sigstore_oidc::IdentityToken;
 use sigstore_sign::{SigningContext, SigningServices};
 use sigstore_trust_root::{SigningConfig as TufSigningConfig, SigstoreInstance, TrustedRoot};
-use sigstore_types::{Artifact, Bundle, DerPublicKey, Sha256Hash};
+use sigstore_types::{Artifact, ArtifactDigest, Bundle, DerPublicKey, HashAlgorithm};
 use sigstore_verify::{verify, Policy, PublicKeyVerificationPolicy, VerificationPolicy};
 
 use std::env;
@@ -242,24 +242,12 @@ fn verify_bundle(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    // The artifact is either a `sha256:<hex>` digest or a file path.
     let artifact_data;
-    let artifact: Artifact<'_> = match artifact_or_digest.strip_prefix("sha256:") {
-        Some(digest_hex) => {
-            let digest_bytes =
-                hex::decode(digest_hex).map_err(|e| format!("Invalid hex digest: {}", e))?;
-            if digest_bytes.len() != 32 {
-                return Err(format!(
-                    "Invalid SHA256 digest length: expected 32 bytes, got {}",
-                    digest_bytes.len()
-                )
-                .into());
-            }
-            Sha256Hash::try_from(digest_bytes.as_slice())
-                .map_err(|e| format!("Invalid digest: {}", e))?
-                .into()
+    let artifact = match parse_digest(&artifact_or_digest) {
+        Some(digest) if !std::path::Path::new(&artifact_or_digest).try_exists()? => {
+            Artifact::from_digest(digest)
         }
-        None => {
+        _ => {
             artifact_data = fs::read(&artifact_or_digest)?;
             Artifact::from_blob(&artifact_data)
         }
@@ -267,4 +255,24 @@ fn verify_bundle(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
 
     verify(artifact, &bundle, policy.as_ref(), &trusted_root)?;
     Ok(())
+}
+
+fn parse_digest(input: &str) -> Option<ArtifactDigest> {
+    let (name, value) = input.split_once(':')?;
+    let algorithm = name.parse::<HashAlgorithm>().ok()?;
+    if name != algorithm.as_rekor_str() {
+        return None;
+    }
+    ArtifactDigest::new(algorithm, hex::decode(value).ok()?).ok()
+}
+
+#[test]
+fn digest_arguments_follow_the_cli_protocol() {
+    for (name, size) in [("sha256", 32), ("sha384", 48), ("sha512", 64)] {
+        let input = format!("{name}:{}", "ab".repeat(size));
+        assert_eq!(parse_digest(&input).unwrap().as_bytes(), vec![0xab; size]);
+        assert!(parse_digest(&format!("{input}00")).is_none());
+    }
+    assert!(parse_digest(&format!("sha-256:{}", "ab".repeat(32))).is_none());
+    assert!(parse_digest(&format!("sha256:{}", "zz".repeat(32))).is_none());
 }
