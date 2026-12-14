@@ -10,7 +10,7 @@ use sigstore_rekor::body::{HashedRekordV002Data, HashedRekordV002Verifier, Rekor
 use sigstore_rekor::RekorV2KeyDetails;
 use sigstore_types::bundle::VerificationMaterialContent;
 use sigstore_types::{
-    Bundle, DerPublicKey, HashAlgorithm, KindVersion, Sha256Hash, SignatureContent,
+    ArtifactDigest, Bundle, DerPublicKey, HashAlgorithm, KindVersion, SignatureContent,
     TransparencyLogEntry,
 };
 use x509_cert::der::Decode;
@@ -36,48 +36,25 @@ pub(crate) fn verify_hashedrekord_entry(
 
     // Validate that the logged digest is the digest of this artifact or DSSE
     // envelope
-    match &body {
+    let decoded;
+    let (algorithm, expected) = match &body {
         RekorEntryBody::HashedRekordV001(rekord) => {
-            // v0.0.1: spec.data.hash.value (hex-encoded SHA-256)
-            let hash = match &bundle.content {
-                SignatureContent::MessageSignature(_) => artifact.sha256()?,
-                SignatureContent::DsseEnvelope(envelope) => {
-                    sigstore_crypto::sha256(&envelope.pae())
-                }
-                _ => {
-                    return Err(Error::UnsupportedBundle(
-                        "unsupported bundle signature content".to_string(),
-                    ))
-                }
-            };
-            let expected =
-                Sha256Hash::from_hex(rekord.spec.data.hash.value.as_str()).map_err(|e| {
-                    Error::malformed_entry(format!("invalid hash in Rekor entry: {}", e))
-                })?;
-            validate_artifact_hash(hash.as_bytes(), expected.as_bytes())?;
+            let logged = &rekord.spec.data.hash;
+            let bytes = logged
+                .value
+                .decode()
+                .map_err(|e| Error::malformed_entry(format!("invalid hash in Rekor entry: {e}")))?;
+            decoded = ArtifactDigest::new(logged.algorithm, bytes)
+                .map_err(|e| Error::malformed_entry(format!("invalid hash in Rekor entry: {e}")))?;
+            (logged.algorithm, decoded.as_bytes())
         }
         RekorEntryBody::HashedRekordV002(rekord) => {
-            // v0.0.2: the key details fix the digest algorithm. The logged key,
-            // digest algorithm and digest length must all agree with them
-            // before the digest itself is compared.
+            // Rekor v2 additionally binds the algorithm to the logged key details.
             let logged = &rekord.spec.hashed_rekord_v002;
-            let algorithm = v002_digest_algorithm(logged)?;
-            let hash = match &bundle.content {
-                SignatureContent::MessageSignature(_) => artifact.digest(algorithm)?,
-                SignatureContent::DsseEnvelope(envelope) => {
-                    // The DSSE pre-authentication encoding is hashed with the
-                    // signature's hash algorithm, e.g. SHA-384 for P-384.
-                    let mut hasher = ArtifactHasher::new(algorithm)?;
-                    hasher.update(&envelope.pae());
-                    hasher.finalize()
-                }
-                _ => {
-                    return Err(Error::UnsupportedBundle(
-                        "unsupported bundle signature content".to_string(),
-                    ))
-                }
-            };
-            validate_artifact_hash(hash.as_bytes(), logged.data.digest.as_bytes())?;
+            (
+                v002_digest_algorithm(logged)?,
+                logged.data.digest.as_bytes(),
+            )
         }
         _ => {
             return Err(Error::malformed_entry(format!(
@@ -86,6 +63,21 @@ pub(crate) fn verify_hashedrekord_entry(
             )));
         }
     };
+
+    let hash = match &bundle.content {
+        SignatureContent::MessageSignature(_) => artifact.digest(algorithm)?,
+        SignatureContent::DsseEnvelope(envelope) => {
+            let mut hasher = ArtifactHasher::new(algorithm)?;
+            hasher.update(&envelope.pae());
+            hasher.finalize()
+        }
+        _ => {
+            return Err(Error::UnsupportedBundle(
+                "unsupported bundle signature content".into(),
+            ))
+        }
+    };
+    validate_artifact_hash(hash.as_bytes(), expected)?;
 
     // Validate certificate matches
     validate_verifier_match(entry, &body, bundle, managed_key)?;
@@ -605,6 +597,67 @@ mod tests {
         match result {
             Err(Error::TransparencyLog(TransparencyLogError::MalformedEntry(message))) => message,
             other => panic!("expected malformed entry, got {other:?}"),
+        }
+    }
+
+    fn v001_bundle(algorithm: &str, digest: &str, content: Value) -> Bundle {
+        let pem = format!("-----BEGIN PUBLIC KEY-----\n{P384_KEY}\n-----END PUBLIC KEY-----\n");
+        let body = json!({
+            "apiVersion": "0.0.1",
+            "kind": "hashedrekord",
+            "spec": {
+                "data": {"hash": {"algorithm": algorithm, "value": digest}},
+                "signature": {"content": SIGNATURE, "publicKey": {"content": STANDARD.encode(pem)}},
+            },
+        });
+        let mut bundle = Entry::conforming_p384().bundle(content);
+        let entry = &mut bundle.verification_material.tlog_entries[0];
+        entry.kind_version = KindVersion::HashedRekordV001;
+        entry.canonicalized_body =
+            serde_json::from_value(json!(STANDARD.encode(body.to_string()))).unwrap();
+        bundle
+    }
+
+    #[test]
+    fn v001_p384_binds_file_and_precomputed_digest() {
+        let digest = sigstore_crypto::sha384(b"artifact");
+        let message = json!({"messageSignature": {"signature": SIGNATURE}});
+        let bundle = v001_bundle("sha384", &digest.to_hex(), message.clone());
+        verify_entry_bundle(&bundle, Artifact::Blob(b"artifact"), P384_KEY).unwrap();
+        let supplied =
+            ArtifactDigest::new(HashAlgorithm::Sha2384, digest.as_bytes().as_slice()).unwrap();
+        verify_entry_bundle(&bundle, Artifact::Digest(supplied), P384_KEY).unwrap();
+        assert_entry_mismatch(
+            verify_entry_bundle(&bundle, Artifact::Blob(b"other"), P384_KEY),
+            "digest mismatch",
+        );
+        for (algorithm, value) in [
+            ("sha256", digest.to_hex()),
+            ("sha384", "00".repeat(32)),
+            ("sha384", "zz".repeat(48)),
+        ] {
+            let invalid = v001_bundle(algorithm, &value, message.clone());
+            assert_malformed_entry(verify_entry_bundle(
+                &invalid,
+                Artifact::Blob(b"artifact"),
+                P384_KEY,
+            ));
+        }
+    }
+
+    #[test]
+    fn v001_dsse_hashes_pae_with_logged_algorithm() {
+        let content = json!({"dsseEnvelope": {
+            "payload": STANDARD.encode(statement()),
+            "payloadType": "application/vnd.in-toto+json",
+            "signatures": [{"sig": SIGNATURE, "keyid": ""}],
+        }});
+        for (algorithm, digest) in [
+            ("sha384", sigstore_crypto::sha384(&pae()).to_hex()),
+            ("sha512", sigstore_crypto::sha512(&pae()).to_hex()),
+        ] {
+            let bundle = v001_bundle(algorithm, &digest, content.clone());
+            verify_entry_bundle(&bundle, Artifact::Blob(b"artifact"), P384_KEY).unwrap();
         }
     }
 
