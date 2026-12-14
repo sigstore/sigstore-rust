@@ -15,6 +15,13 @@ This crate handles parsing and management of Sigstore trusted root bundles. The 
 - **Validity periods**: Time-based key and certificate validity checking
 - **Custom TUF repos**: Support for custom TUF repository URLs
 
+## Signing service rotation
+
+`SigningConfig::eligible_services(None)` evaluates all four service lists at
+one instant. The preferred endpoint uses the highest supported API version
+and the newest validity start within that version. Exact ties keep the
+repository's order. Pass `Some(1)` or `Some(2)` to restrict the Rekor version.
+
 ## Trust Anchors
 
 | Component | Purpose |

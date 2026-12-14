@@ -88,7 +88,7 @@ pub mod tuf;
 
 pub use error::{Error, Result};
 pub use signing_config::{
-    ServiceConfiguration, ServiceEndpoint, ServiceSelector, SigningConfig,
+    EligibleServices, ServiceConfiguration, ServiceEndpoint, ServiceSelector, SigningConfig,
     SIGNING_CONFIG_MEDIA_TYPE, SIGSTORE_GITHUB_SIGNING_CONFIG, SIGSTORE_PRODUCTION_SIGNING_CONFIG,
     SIGSTORE_STAGING_SIGNING_CONFIG, SUPPORTED_FULCIO_VERSIONS, SUPPORTED_REKOR_VERSIONS,
     SUPPORTED_TSA_VERSIONS,

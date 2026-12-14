@@ -196,80 +196,118 @@ impl SigningConfig {
         Self::from_json(&std::fs::read_to_string(path)?)
     }
 
-    /// Get valid Rekor endpoints, optionally filtered by version
-    ///
-    /// If `force_version` is Some, only returns endpoints with that major version.
-    /// Otherwise returns all valid endpoints for supported versions.
-    ///
-    /// Endpoints are sorted by version descending (highest first).
-    pub fn eligible_rekor_urls(&self, force_version: Option<u32>) -> Vec<&ServiceEndpoint> {
-        let mut endpoints: Vec<_> = self
-            .rekor_tlog_urls
-            .iter()
-            .filter(|e| {
-                // Must be valid
-                if !e.is_valid() {
-                    return false;
-                }
-                // Must be a supported version
-                if !SUPPORTED_REKOR_VERSIONS.contains(&e.major_api_version) {
-                    return false;
-                }
-                // If forcing a version, must match
-                if let Some(v) = force_version {
-                    return e.major_api_version == v;
-                }
-                true
-            })
-            .collect();
-
-        // Sort by version descending (highest version first)
-        endpoints.sort_by_key(|e| std::cmp::Reverse(e.major_api_version));
-        endpoints
+    /// Select candidates for all services at one instant, optionally forcing
+    /// a particular supported Rekor version. Check selector requirements
+    /// against these same candidates before choosing an endpoint.
+    pub fn eligible_services(&self, rekor_version: Option<u32>) -> EligibleServices<'_> {
+        let now = jiff::Timestamp::now();
+        EligibleServices {
+            rekor: eligible(
+                &self.rekor_tlog_urls,
+                SUPPORTED_REKOR_VERSIONS,
+                rekor_version,
+                now,
+            ),
+            fulcio: eligible(&self.ca_urls, SUPPORTED_FULCIO_VERSIONS, None, now),
+            tsa: eligible(&self.tsa_urls, SUPPORTED_TSA_VERSIONS, None, now),
+            oidc: eligible(&self.oidc_urls, SUPPORTED_OIDC_VERSIONS, None, now),
+        }
     }
 
-    /// Get the best Rekor endpoint (highest version available)
-    ///
-    /// If `force_version` is Some, returns the first endpoint with that version.
+    /// Eligible Rekor endpoints, highest supported version and newest start first.
+    pub fn eligible_rekor_urls(&self, force_version: Option<u32>) -> Vec<&ServiceEndpoint> {
+        eligible(
+            &self.rekor_tlog_urls,
+            SUPPORTED_REKOR_VERSIONS,
+            force_version,
+            jiff::Timestamp::now(),
+        )
+    }
+
+    /// The preferred Rekor endpoint, if available.
     pub fn rekor_url(&self, force_version: Option<u32>) -> Option<&ServiceEndpoint> {
         self.eligible_rekor_urls(force_version).first().copied()
     }
 
-    /// Get valid Fulcio endpoints
+    /// Eligible Fulcio endpoints, highest supported version and newest start first.
     pub fn eligible_fulcio_urls(&self) -> Vec<&ServiceEndpoint> {
-        self.ca_urls
-            .iter()
-            .filter(|e| e.is_valid() && SUPPORTED_FULCIO_VERSIONS.contains(&e.major_api_version))
-            .collect()
+        eligible(
+            &self.ca_urls,
+            SUPPORTED_FULCIO_VERSIONS,
+            None,
+            jiff::Timestamp::now(),
+        )
     }
 
-    /// Get the best Fulcio endpoint
+    /// The preferred Fulcio endpoint, if available.
     pub fn fulcio_url(&self) -> Option<&ServiceEndpoint> {
         self.eligible_fulcio_urls().first().copied()
     }
 
-    /// Get valid TSA endpoints
+    /// Eligible TSA endpoints, highest supported version and newest start first.
     pub fn eligible_tsa_urls(&self) -> Vec<&ServiceEndpoint> {
-        self.tsa_urls
-            .iter()
-            .filter(|e| e.is_valid() && SUPPORTED_TSA_VERSIONS.contains(&e.major_api_version))
-            .collect()
+        eligible(
+            &self.tsa_urls,
+            SUPPORTED_TSA_VERSIONS,
+            None,
+            jiff::Timestamp::now(),
+        )
     }
 
-    /// Get the best TSA endpoint
+    /// The preferred TSA endpoint, if available.
     pub fn tsa_url(&self) -> Option<&ServiceEndpoint> {
         self.eligible_tsa_urls().first().copied()
     }
 
-    /// Get valid OIDC provider URLs
+    /// Eligible OIDC endpoints, highest supported version and newest start first.
     pub fn eligible_oidc_urls(&self) -> Vec<&ServiceEndpoint> {
-        self.oidc_urls.iter().filter(|e| e.is_valid()).collect()
+        eligible(
+            &self.oidc_urls,
+            SUPPORTED_OIDC_VERSIONS,
+            None,
+            jiff::Timestamp::now(),
+        )
     }
 
-    /// Get the best OIDC provider URL
+    /// The preferred OIDC endpoint, if available.
     pub fn oidc_url(&self) -> Option<&ServiceEndpoint> {
         self.eligible_oidc_urls().first().copied()
     }
+}
+
+/// Valid endpoints ordered by descending API version, then newest start.
+/// Exact ties keep the configuration's order.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct EligibleServices<'a> {
+    /// Rekor candidates.
+    pub rekor: Vec<&'a ServiceEndpoint>,
+    /// Fulcio candidates.
+    pub fulcio: Vec<&'a ServiceEndpoint>,
+    /// Timestamp authorities.
+    pub tsa: Vec<&'a ServiceEndpoint>,
+    /// OIDC providers.
+    pub oidc: Vec<&'a ServiceEndpoint>,
+}
+
+const SUPPORTED_OIDC_VERSIONS: &[u32] = &[1];
+
+fn eligible<'a>(
+    endpoints: &'a [ServiceEndpoint],
+    versions: &[u32],
+    force_version: Option<u32>,
+    now: jiff::Timestamp,
+) -> Vec<&'a ServiceEndpoint> {
+    let mut candidates: Vec<_> = endpoints
+        .iter()
+        .filter(|e| {
+            e.valid_for.contains(now)
+                && versions.contains(&e.major_api_version)
+                && force_version.is_none_or(|v| e.major_api_version == v)
+        })
+        .collect();
+    candidates.sort_by_key(|e| std::cmp::Reverse((e.major_api_version, e.valid_for.start)));
+    candidates
 }
 
 #[cfg(test)]
@@ -295,28 +333,26 @@ mod tests {
     }
 
     #[test]
-    fn test_rekor_url_highest_version() {
-        let config = SigningConfig::from_json(SIGSTORE_STAGING_SIGNING_CONFIG)
-            .expect("Failed to parse staging config");
-        if let Some(rekor) = config.rekor_url(None) {
-            // Staging should have V2 available
-            println!("Best Rekor: {} v{}", rekor.url, rekor.major_api_version);
-        }
-    }
-
-    #[test]
-    fn test_rekor_url_force_version() {
-        let config = SigningConfig::from_json(SIGSTORE_STAGING_SIGNING_CONFIG)
-            .expect("Failed to parse staging config");
-
-        // Force V1
-        if let Some(rekor) = config.rekor_url(Some(1)) {
-            assert_eq!(rekor.major_api_version, 1);
-        }
-
-        // Force V2
-        if let Some(rekor) = config.rekor_url(Some(2)) {
-            assert_eq!(rekor.major_api_version, 2);
+    fn rotation_prefers_version_then_start_time_with_inclusive_bounds() {
+        let now = "2026-01-01T00:00:00Z".parse().unwrap();
+        let endpoint = |version, start: &str, url: &str| ServiceEndpoint {
+            url: url.into(),
+            major_api_version: version,
+            valid_for: TimeRange::new(start.parse().unwrap(), Some(now)),
+            operator: Some("example.org".into()),
+        };
+        let mut endpoints = [
+            endpoint(2, "2024-01-01T00:00:00Z", "old"),
+            endpoint(1, "2026-01-01T00:00:00Z", "legacy"),
+            endpoint(2, "2025-01-01T00:00:00Z", "current"),
+            endpoint(3, "2026-01-01T00:00:00Z", "unsupported"),
+        ];
+        for _ in 0..2 {
+            let candidates = eligible(&endpoints, &[1, 2], None, now);
+            assert_eq!(candidates[0].url, "current");
+            assert_eq!(eligible(&endpoints, &[1, 2], Some(1), now)[0].url, "legacy");
+            assert!(eligible(&endpoints, &[1, 2], Some(3), now).is_empty());
+            endpoints.reverse();
         }
     }
 
