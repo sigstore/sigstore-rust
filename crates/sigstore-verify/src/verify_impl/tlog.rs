@@ -28,12 +28,14 @@ use std::collections::HashMap;
 /// * `bundle` - The bundle containing transparency log entries
 /// * `rekor_keys` - Trusted root for cryptographic verification
 /// * `logs` - Trusted log origins (see [`RekorLogs`])
+/// * `signing_times` - Verified signing times (see [`verify_checkpoint`])
 /// * `not_before` - Certificate validity start time (Unix timestamp)
 /// * `not_after` - Certificate validity end time (Unix timestamp)
 pub fn verify_tlog_entries(
     bundle: &Bundle,
     rekor_keys: &Keyring,
     logs: &RekorLogs,
+    signing_times: &[jiff::Timestamp],
     not_before: jiff::Timestamp,
     not_after: jiff::Timestamp,
 ) -> Result<Option<jiff::Timestamp>> {
@@ -41,7 +43,7 @@ pub fn verify_tlog_entries(
 
     for entry in &bundle.verification_material.tlog_entries {
         // Verify Merkle inclusion proof, checkpoint signature and SET
-        verify_entry_inclusion(entry, rekor_keys, logs)?;
+        verify_entry_inclusion(entry, rekor_keys, logs, signing_times)?;
 
         // Only a Rekor v1 SET authenticates integratedTime. An inclusion proof
         // authenticates the body, not this separate timestamp field.
@@ -113,10 +115,11 @@ pub fn verify_entry_inclusion(
     entry: &TransparencyLogEntry,
     rekor_keys: &Keyring,
     logs: &RekorLogs,
+    signing_times: &[jiff::Timestamp],
 ) -> Result<()> {
     if let Some(ref inclusion_proof) = entry.inclusion_proof {
         verify_merkle_inclusion(entry, inclusion_proof)?;
-        verify_checkpoint(entry, inclusion_proof, rekor_keys, logs)?;
+        verify_checkpoint(entry, inclusion_proof, rekor_keys, logs, signing_times)?;
     }
 
     if entry.inclusion_promise.is_some() {
@@ -220,11 +223,17 @@ fn log_origin(base_url: &str) -> Option<String> {
 /// line, must also equal the origin of that log (the host of its base URL).
 /// Rekor v1 origins carry a tree ID that the trusted root does not record, so
 /// only the signing key is bound for them.
+///
+/// The log key's validity window must cover every verified signing time in
+/// `signing_times`, so a retired log key cannot vouch for later signatures.
+/// Without a verified time (possible only for managed keys) the window only
+/// has to have started, because the signature may predate the key's retirement.
 pub fn verify_checkpoint(
     entry: &TransparencyLogEntry,
     inclusion_proof: &InclusionProof,
     rekor_keys: &Keyring,
     logs: &RekorLogs,
+    signing_times: &[jiff::Timestamp],
 ) -> Result<()> {
     let is_v2 = is_rekor_v2(entry);
     let checkpoint = inclusion_proof
@@ -247,19 +256,9 @@ pub fn verify_checkpoint(
 
     let log_id = Sha256Hash::try_from(entry.log_id.key_id.as_bytes())
         .map_err(|e| Error::malformed_entry(format!("invalid Rekor log ID: {e}")))?;
-    let now = jiff::Timestamp::now();
-    let key = rekor_keys.key_started_by(&log_id, now).ok_or_else(|| {
-        if rekor_keys.key(&log_id).is_some() {
-            crate::error::TransparencyLogError::LogKeyNotValidAt {
-                log_id: entry.log_id.key_id.clone(),
-                time: now,
-            }
-            .into()
-        } else {
-            Error::unknown_log(entry.log_id.key_id.clone())
-        }
-    })?;
-
+    let key = rekor_keys
+        .key(&log_id)
+        .ok_or_else(|| Error::unknown_log(entry.log_id.key_id.clone()))?;
     let origin = if is_v2 {
         let origin = logs.origin(&log_id).ok_or_else(|| {
             Error::checkpoint(format!(
@@ -287,14 +286,29 @@ pub fn verify_checkpoint(
             && origin.is_none_or(|origin| sig.name == origin)
             && key.verify(message, &sig.signature).is_ok()
     });
-    if signed_by_log {
-        Ok(())
-    } else {
-        Err(Error::checkpoint(format!(
+    if !signed_by_log {
+        return Err(Error::checkpoint(format!(
             "checkpoint has no valid signature from the entry's log {}",
             entry.log_id.key_id
-        )))
+        )));
     }
+
+    let not_valid_at = |time| crate::error::TransparencyLogError::LogKeyNotValidAt {
+        log_id: entry.log_id.key_id.clone(),
+        time,
+    };
+    if signing_times.is_empty() {
+        let now = jiff::Timestamp::now();
+        if rekor_keys.key_started_by(&log_id, now).is_none() {
+            return Err(not_valid_at(now).into());
+        }
+    }
+    for &time in signing_times {
+        if rekor_keys.key_at(&log_id, time).is_none() {
+            return Err(not_valid_at(time).into());
+        }
+    }
+    Ok(())
 }
 
 fn is_rekor_v2(entry: &TransparencyLogEntry) -> bool {
@@ -515,7 +529,7 @@ mod tests {
             }
 
             fn verify(&self, entry: &TransparencyLogEntry) -> Result<()> {
-                verify_entry_inclusion(entry, &self.keyring, &self.rekor_logs)
+                verify_entry_inclusion(entry, &self.keyring, &self.rekor_logs, &[])
             }
         }
 
@@ -798,7 +812,7 @@ mod tests {
                 kind_version,
                 CanonicalizedBody::new(b"{}".to_vec()),
             );
-            let err = verify_checkpoint(&entry, &proof, &keyring, &logs)
+            let err = verify_checkpoint(&entry, &proof, &keyring, &logs, &[])
                 .expect_err("empty checkpoint must fail");
             assert!(
                 matches!(
@@ -849,7 +863,7 @@ mod tests {
         let logs = RekorLogs {
             origins: HashMap::new(),
         };
-        let err = verify_checkpoint(&entry, &proof, &keyring, &logs)
+        let err = verify_checkpoint(&entry, &proof, &keyring, &logs, &[])
             .expect_err("mismatched root must fail");
         assert!(
             matches!(
