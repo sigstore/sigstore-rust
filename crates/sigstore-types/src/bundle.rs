@@ -95,6 +95,9 @@ impl FromStr for MediaType {
 }
 
 /// The main Sigstore bundle structure
+///
+/// Deserialization requires exactly one of `messageSignature` and
+/// `dsseEnvelope`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
@@ -238,7 +241,10 @@ impl MessageDigest {
 }
 
 /// Verification material containing certificate/key and log entries
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Deserialization requires exactly one of the certificate, certificate chain
+/// and public key fields.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct VerificationMaterial {
@@ -246,10 +252,8 @@ pub struct VerificationMaterial {
     #[serde(flatten)]
     pub content: VerificationMaterialContent,
     /// Transparency log entries
-    #[serde(default)]
     pub tlog_entries: Vec<TransparencyLogEntry>,
     /// RFC 3161 timestamp verification data
-    #[serde(default, deserialize_with = "deserialize_null_as_default")]
     pub timestamp_verification_data: TimestampVerificationData,
 }
 
@@ -693,7 +697,23 @@ fn default_media_type() -> MediaType {
     MediaType::Bundle0_1
 }
 
-// Custom Deserialize implementation for Bundle
+/// Take the one field of a protobuf `oneof` that is set.
+///
+/// Flattening an externally tagged enum instead would silently use the first
+/// matching field in document order, so other verifiers could interpret the
+/// same bundle differently.
+fn exactly_one<T, E: serde::de::Error>(
+    fields: impl IntoIterator<Item = Option<T>>,
+    names: &str,
+) -> std::result::Result<T, E> {
+    let mut set = fields.into_iter().flatten();
+    match (set.next(), set.next()) {
+        (Some(value), None) => Ok(value),
+        (None, _) => Err(E::custom(format!("missing one of {names}"))),
+        (Some(_), Some(_)) => Err(E::custom(format!("more than one of {names} is set"))),
+    }
+}
+
 impl<'de> Deserialize<'de> for Bundle {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -706,16 +726,73 @@ impl<'de> Deserialize<'de> for Bundle {
             #[serde(default = "default_media_type")]
             media_type: MediaType,
             verification_material: VerificationMaterial,
-            #[serde(flatten)]
-            content: SignatureContent,
+            message_signature: Option<MessageSignature>,
+            dsse_envelope: Option<DsseEnvelope>,
         }
 
         let helper = BundleHelper::deserialize(deserializer)?;
+        let content = exactly_one(
+            [
+                helper
+                    .message_signature
+                    .map(SignatureContent::MessageSignature),
+                helper.dsse_envelope.map(SignatureContent::DsseEnvelope),
+            ],
+            "`messageSignature`, `dsseEnvelope`",
+        )?;
 
         Ok(Bundle {
             media_type: helper.media_type,
             verification_material: helper.verification_material,
-            content: helper.content,
+            content,
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for VerificationMaterial {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct ChainHelper {
+            certificates: Vec<X509Certificate>,
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MaterialHelper {
+            certificate: Option<CertificateContent>,
+            x509_certificate_chain: Option<ChainHelper>,
+            public_key: Option<PublicKeyIdentifier>,
+            #[serde(default)]
+            tlog_entries: Vec<TransparencyLogEntry>,
+            #[serde(default, deserialize_with = "deserialize_null_as_default")]
+            timestamp_verification_data: TimestampVerificationData,
+        }
+
+        let helper = MaterialHelper::deserialize(deserializer)?;
+        let content = exactly_one(
+            [
+                helper
+                    .certificate
+                    .map(VerificationMaterialContent::Certificate),
+                helper.x509_certificate_chain.map(|chain| {
+                    VerificationMaterialContent::X509CertificateChain {
+                        certificates: chain.certificates,
+                    }
+                }),
+                helper
+                    .public_key
+                    .map(VerificationMaterialContent::PublicKey),
+            ],
+            "`certificate`, `x509CertificateChain`, `publicKey`",
+        )?;
+
+        Ok(VerificationMaterial {
+            content,
+            tlog_entries: helper.tlog_entries,
+            timestamp_verification_data: helper.timestamp_verification_data,
         })
     }
 }
@@ -738,6 +815,58 @@ mod tests {
             MediaType::from_str("application/vnd.dev.sigstore.bundle.v0.3+json").unwrap(),
             MediaType::Bundle0_3
         );
+    }
+
+    #[test]
+    fn exactly_one_field_of_each_oneof_must_be_set() {
+        const SIGNATURE: &str = r#""messageSignature":{"signature":"AA=="}"#;
+        const ENVELOPE: &str =
+            r#""dsseEnvelope":{"payload":"AA==","payloadType":"t","signatures":[{"sig":"AA=="}]}"#;
+        const CERTIFICATE: &str = r#""certificate":{"rawBytes":"AA=="}"#;
+        const CHAIN: &str = r#""x509CertificateChain":{"certificates":[{"rawBytes":"AA=="}]}"#;
+        const KEY: &str = r#""publicKey":{"hint":"h"}"#;
+        let parse = |material: &[&str], content: &[&str]| {
+            let mut fields = vec![format!(
+                r#""verificationMaterial":{{{}}}"#,
+                material.join(",")
+            )];
+            fields.extend(content.iter().map(|field| field.to_string()));
+            Bundle::from_json(&format!("{{{}}}", fields.join(",")))
+        };
+
+        for material in [CERTIFICATE, CHAIN, KEY] {
+            for content in [SIGNATURE, ENVELOPE] {
+                let bundle = parse(&[material], &[content]).unwrap();
+                assert_eq!(
+                    Bundle::from_json(&bundle.to_json().unwrap()).unwrap(),
+                    bundle
+                );
+            }
+        }
+        // In protobuf JSON a null field is unset.
+        parse(
+            &[CERTIFICATE, r#""publicKey":null"#],
+            &[r#""messageSignature":null"#, ENVELOPE],
+        )
+        .unwrap();
+
+        for (material, content, expected) in [
+            (
+                &[CERTIFICATE][..],
+                &[SIGNATURE, ENVELOPE][..],
+                "more than one of",
+            ),
+            (&[CERTIFICATE], &[ENVELOPE, SIGNATURE], "more than one of"),
+            (&[CERTIFICATE], &[ENVELOPE, ENVELOPE], "duplicate field"),
+            (&[CERTIFICATE], &[], "missing one of"),
+            (&[CERTIFICATE, KEY], &[SIGNATURE], "more than one of"),
+            (&[KEY, CERTIFICATE], &[SIGNATURE], "more than one of"),
+            (&[CHAIN, CERTIFICATE], &[SIGNATURE], "more than one of"),
+            (&[], &[SIGNATURE], "missing one of"),
+        ] {
+            let err = parse(material, content).unwrap_err().to_string();
+            assert!(err.contains(expected), "{material:?} {content:?}: {err}");
+        }
     }
 
     #[test]
