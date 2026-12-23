@@ -106,6 +106,7 @@ pub(crate) fn validate_integrated_time_not_in_future(
 ///     duplicated proof root to match the checkpoint root.
 /// - If an inclusion promise (SET) is present, verifies it against the
 ///   Rekor key for the entry's log ID (see [`verify_set`]).
+/// - An entry with neither is rejected: nothing shows that it was logged.
 ///
 /// Time-related checks (integrated time vs. certificate validity) are not
 /// performed here; see [`verify_tlog_entries`].
@@ -121,6 +122,12 @@ pub fn verify_entry_inclusion(
 
     if entry.inclusion_promise.is_some() {
         verify_set(entry, rekor_keys)?;
+    }
+
+    // Structural validation only requires one entry of the bundle to carry
+    // evidence, so an unproven entry could accompany a proven one.
+    if entry.inclusion_proof.is_none() && entry.inclusion_promise.is_none() {
+        return Err(crate::error::TransparencyLogError::MissingInclusionEvidence.into());
     }
 
     Ok(())

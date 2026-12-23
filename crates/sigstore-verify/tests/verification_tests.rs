@@ -2233,6 +2233,45 @@ fn test_checkpoint_rejects_a_checkpoint_from_another_trusted_log() {
 }
 
 #[test]
+fn every_log_entry_must_carry_inclusion_evidence() {
+    // Append a copy of the proven entry without its proof and promise.
+    let with_unproven_entry = |json: &str| {
+        let mut bundle = Bundle::from_json(json).unwrap();
+        let entries = &mut bundle.verification_material.tlog_entries;
+        let mut unproven = entries[0].clone();
+        unproven.inclusion_proof = None;
+        unproven.inclusion_promise = None;
+        entries.push(unproven);
+        bundle
+    };
+
+    let keyless = verify(
+        CONDA_PACKAGE,
+        &with_unproven_entry(CONDA_ATTESTATION_REKOR2_BUNDLE),
+        &VerificationPolicy::any_identity(),
+        &staging_root(),
+    );
+    let managed_key = verify(
+        MANAGED_KEY_ARTIFACT,
+        &with_unproven_entry(MANAGED_KEY_BUNDLE),
+        &PublicKeyVerificationPolicy::new(managed_key_public_key()),
+        &production_root(),
+    );
+    for result in [keyless, managed_key] {
+        let err = result.expect_err("an unproven entry must be rejected");
+        assert!(
+            matches!(
+                err,
+                sigstore_verify::Error::TransparencyLog(
+                    sigstore_verify::TransparencyLogError::MissingInclusionEvidence
+                )
+            ),
+            "got: {err:?}"
+        );
+    }
+}
+
+#[test]
 fn test_public_key_checkpoint_rejects_an_unknown_log() {
     let mut bundle = Bundle::from_json(MANAGED_KEY_P384_BUNDLE).unwrap();
     let key = sigstore_types::DerPublicKey::from_pem(MANAGED_KEY_P384_PUBLIC_KEY).unwrap();
