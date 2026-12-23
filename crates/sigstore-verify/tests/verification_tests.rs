@@ -2330,3 +2330,96 @@ fn missing_sct_is_typed() {
         "unexpected error: {err:?}"
     );
 }
+
+/// The trusted root with one log key's validity window replaced.
+fn root_with_log_window(
+    mut root: TrustedRoot,
+    log: &str,
+    start: &str,
+    end: Option<&str>,
+) -> TrustedRoot {
+    let log = root
+        .tlogs
+        .iter_mut()
+        .find(|tlog| tlog.base_url.contains(log))
+        .expect("log is in the trusted root");
+    log.public_key.valid_for = Some(sigstore_types::TimeRange::new(
+        start.parse().unwrap(),
+        end.map(|end| end.parse().unwrap()),
+    ));
+    root
+}
+
+fn assert_log_key_not_valid(result: sigstore_verify::Result<sigstore_verify::VerificationResult>) {
+    let err = result.expect_err("the log key was not valid at the signing time");
+    assert!(
+        matches!(
+            err,
+            sigstore_verify::Error::TransparencyLog(
+                sigstore_verify::TransparencyLogError::LogKeyNotValidAt { .. }
+            )
+        ),
+        "got: {err:?}"
+    );
+}
+
+#[test]
+fn checkpoint_key_must_be_valid_at_the_signing_time() {
+    // Signed and timestamped on 2026-05-26.
+    let bundle = Bundle::from_json(include_str!(
+        "../test_data/bundles/conda-attestation-rekor2.sigstore.json"
+    ))
+    .unwrap();
+    let artifact = include_bytes!("../test_data/bundles/signed-package-2.1.0-hb0f4dca_0.conda");
+    let verify_with = |start: &str, end: Option<&str>| {
+        verify(
+            artifact.as_slice(),
+            &bundle,
+            &VerificationPolicy::any_identity(),
+            &root_with_log_window(staging_root(), "log2025-alpha3", start, end),
+        )
+    };
+
+    // A log retired after signing still verifies historical bundles.
+    let time = verify_with("2025-09-22T00:00:00Z", Some("2026-06-01T00:00:00Z"))
+        .unwrap()
+        .verified_timestamps()[0]
+        .to_string();
+    // The window includes its endpoints.
+    verify_with(&time, Some(&time)).unwrap();
+
+    assert_log_key_not_valid(verify_with(
+        "2025-09-22T00:00:00Z",
+        Some("2026-03-01T00:00:00Z"),
+    ));
+    assert_log_key_not_valid(verify_with("2026-06-01T00:00:00Z", None));
+}
+
+#[test]
+fn managed_key_checkpoint_key_must_be_valid_at_a_verified_signing_time() {
+    let mut bundle = Bundle::from_json(MANAGED_KEY_P384_BUNDLE).unwrap();
+    let policy = PublicKeyVerificationPolicy::new(
+        sigstore_types::DerPublicKey::from_pem(MANAGED_KEY_P384_PUBLIC_KEY).unwrap(),
+    );
+    let retired = root_with_log_window(
+        production_root(),
+        "log2025-1",
+        "2025-09-23T00:00:00Z",
+        Some("2025-09-24T00:00:00Z"),
+    );
+    assert_log_key_not_valid(verify(
+        MANAGED_KEY_P384_ARTIFACT,
+        &bundle,
+        &policy,
+        &retired,
+    ));
+
+    // Without a verified time the signature may predate the key's retirement.
+    bundle
+        .verification_material
+        .timestamp_verification_data
+        .rfc3161_timestamps
+        .clear();
+    let result = verify(MANAGED_KEY_P384_ARTIFACT, &bundle, &policy, &retired).unwrap();
+    assert!(result.verified_timestamps().is_empty());
+}
