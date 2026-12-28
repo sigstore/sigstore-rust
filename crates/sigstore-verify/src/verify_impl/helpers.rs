@@ -137,7 +137,7 @@ pub fn has_v2_tlog_entries(bundle: &Bundle) -> bool {
 /// whose SET does not verify is a hard error, not a skipped candidate.
 ///
 /// Returns every authenticated integrated time.
-fn extract_v1_integrated_times_with_promise(
+pub(crate) fn extract_v1_integrated_times_with_promise(
     bundle: &Bundle,
     rekor_keys: &sigstore_crypto::Keyring,
 ) -> Result<Vec<jiff::Timestamp>> {

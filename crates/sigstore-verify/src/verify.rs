@@ -807,6 +807,7 @@ impl Verifier {
                 bundle,
                 &self.rekor_keys,
                 &self.rekor_logs,
+                &result.verified_timestamps,
                 cert_info.not_before,
                 cert_info.not_after,
             )?;
@@ -868,47 +869,39 @@ impl Verifier {
         let public_key = &policy.public_key;
         let mut result = VerificationResult::new();
 
+        // RFC 3161 timestamps are optional for managed keys, but a timestamp
+        // that is present must verify, as on the keyless path.
+        let signature = crate::verify_impl::helpers::extract_signature(&bundle.content)?;
+        let tsa_times = crate::verify_impl::helpers::extract_tsa_timestamps(
+            bundle,
+            &signature,
+            &self.trusted_root,
+        )?;
+
         // Verify transparency log entries (Merkle inclusion proofs, checkpoints,
-        // SETs) without certificate time validation.
+        // SETs) without certificate time validation. Every verified time is
+        // collected first, because log keys must have been valid at each.
+        if policy.verify_tlog {
+            result.verified_timestamps =
+                crate::verify_impl::helpers::extract_v1_integrated_times_with_promise(
+                    bundle,
+                    &self.rekor_keys,
+                )?;
+            result.integrated_time = result.verified_timestamps.iter().min().copied();
+        }
+        result.verified_timestamps.extend(tsa_times);
+
         if policy.verify_tlog {
             for entry in &bundle.verification_material.tlog_entries {
                 crate::verify_impl::tlog::verify_entry_inclusion(
                     entry,
                     &self.rekor_keys,
                     &self.rekor_logs,
+                    &result.verified_timestamps,
                 )?;
-
-                let is_rekor_v1 = matches!(
-                    entry.kind_version,
-                    KindVersion::HashedRekordV001 | KindVersion::DsseV001 | KindVersion::IntotoV002
-                );
-                if is_rekor_v1 && entry.inclusion_promise.is_some() {
-                    if let Some(time) = entry.integrated_time {
-                        crate::verify_impl::tlog::validate_integrated_time_not_in_future(
-                            time,
-                            jiff::Timestamp::now(),
-                        )?;
-                        result.integrated_time = Some(crate::verify_impl::tlog::earliest(
-                            result.integrated_time,
-                            time,
-                        ));
-                        result.verified_timestamps.push(time);
-                    }
-                }
             }
             result.tlog_verified = true;
         }
-
-        // RFC 3161 timestamps are optional for managed keys, but a timestamp
-        // that is present must verify, as on the keyless path.
-        let signature = crate::verify_impl::helpers::extract_signature(&bundle.content)?;
-        result
-            .verified_timestamps
-            .extend(crate::verify_impl::helpers::extract_tsa_timestamps(
-                bundle,
-                &signature,
-                &self.trusted_root,
-            )?);
 
         // Verify the signature
         match &bundle.content {
