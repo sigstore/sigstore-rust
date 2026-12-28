@@ -393,7 +393,7 @@ mod tests {
     #[test]
     fn async_hashing_yields_even_when_reads_are_ready() {
         let mut hasher = Sha256Hasher::new();
-        let mut future = Box::pin(hash_async_reader(
+        let mut future = std::pin::pin!(hash_async_reader(
             BlockingReader(&[42_u8][..]),
             std::slice::from_mut(&mut hasher),
         ));
