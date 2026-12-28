@@ -175,6 +175,10 @@ pub enum TransparencyLogError {
     #[error("log entry has no inclusion promise")]
     MissingInclusionPromise,
 
+    /// The entry has neither an inclusion proof nor an inclusion promise.
+    #[error("log entry has neither an inclusion proof nor an inclusion promise")]
+    MissingInclusionEvidence,
+
     /// The inclusion proof carries no checkpoint.
     #[error("inclusion proof has no checkpoint")]
     MissingCheckpoint,
