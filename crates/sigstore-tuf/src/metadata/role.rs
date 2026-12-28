@@ -157,6 +157,20 @@ fn path_pattern_matches(
         .all(|(pattern, target)| pattern.matches(target)))
 }
 
+/// A `delegations` block within a targets metadata file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Delegations {
+    /// Keys referenced by the delegated roles, indexed by declared key ID.
+    pub keys: BTreeMap<String, Key>,
+    /// The ordered list of delegated roles.
+    #[serde(default)]
+    pub roles: Vec<DelegatedRole>,
+    /// Producer-specific extras, preserved.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,18 +293,4 @@ mod tests {
         let r = role(serde_json::json!({ "name": "d", "keyids": [], "threshold": 1 }));
         assert!(!r.matches_path("anything").unwrap());
     }
-}
-
-/// A `delegations` block within a targets metadata file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct Delegations {
-    /// Keys referenced by the delegated roles, indexed by declared key ID.
-    pub keys: BTreeMap<String, Key>,
-    /// The ordered list of delegated roles.
-    #[serde(default)]
-    pub roles: Vec<DelegatedRole>,
-    /// Producer-specific extras, preserved.
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, Value>,
 }
