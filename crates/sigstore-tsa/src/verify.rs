@@ -370,11 +370,12 @@ fn verify_cms_signature(
     let signature_bytes = signer_info.signature.as_bytes();
 
     // Verify the signature
-    verify_ecdsa_signature(
+    verify_signer_signature(
         signature_bytes,
         &signed_attrs_bytes,
         &signer_cert,
         digest_alg_oid,
+        &signer_info.signature_algorithm.oid,
     )?;
 
     Ok(signer_cert)
@@ -492,12 +493,22 @@ fn verify_message_digest_attribute(
 }
 
 /// Verify the CMS signature with the shared crypto verification API.
-fn verify_ecdsa_signature(
+///
+/// ECDSA signers (P-256, P-384) and RSA signers with PKCS#1 v1.5 padding are accepted. For RSA,
+/// the SignerInfo's signature algorithm must be `rsaEncryption` (RFC 3370 allows it, and most
+/// public authorities use it) or the `sha*WithRSAEncryption` that matches the digest algorithm;
+/// RSASSA-PSS is refused.
+fn verify_signer_signature(
     signature: &[u8],
     message: &[u8],
     certificate: &Certificate,
     digest_alg_oid: &ObjectIdentifier,
+    signature_alg_oid: &ObjectIdentifier,
 ) -> Result<()> {
+    use const_oid::db::rfc5912::{
+        RSA_ENCRYPTION, SHA_256_WITH_RSA_ENCRYPTION, SHA_384_WITH_RSA_ENCRYPTION,
+        SHA_512_WITH_RSA_ENCRYPTION,
+    };
     use x509_cert::der::Encode;
 
     let spki = &certificate.tbs_certificate.subject_public_key_info;
@@ -507,15 +518,32 @@ fn verify_ecdsa_signature(
 
     let algorithm =
         KeyAlgorithm::from_spki(&public_key).map_err(|e| Error::SignatureInvalid(e.to_string()))?;
-    if !matches!(algorithm, KeyAlgorithm::EcdsaP256 | KeyAlgorithm::EcdsaP384) {
-        return Err(Error::SignatureInvalid("not an EC key".into()));
-    }
     let hash = match *digest_alg_oid {
         OID_SHA256 => sigstore_types::HashAlgorithm::Sha2256,
         OID_SHA384 => sigstore_types::HashAlgorithm::Sha2384,
         OID_SHA512 => sigstore_types::HashAlgorithm::Sha2512,
         _ => return Err(Error::UnsupportedHashAlgorithm(digest_alg_oid.to_string())),
     };
+    match algorithm {
+        KeyAlgorithm::EcdsaP256 | KeyAlgorithm::EcdsaP384 => {}
+        KeyAlgorithm::Rsa => {
+            let matching = match hash {
+                sigstore_types::HashAlgorithm::Sha2256 => SHA_256_WITH_RSA_ENCRYPTION,
+                sigstore_types::HashAlgorithm::Sha2384 => SHA_384_WITH_RSA_ENCRYPTION,
+                _ => SHA_512_WITH_RSA_ENCRYPTION,
+            };
+            if *signature_alg_oid != RSA_ENCRYPTION && *signature_alg_oid != matching {
+                return Err(Error::SignatureInvalid(format!(
+                    "RSA signature algorithm {signature_alg_oid} does not match digest algorithm {digest_alg_oid}"
+                )));
+            }
+        }
+        _ => {
+            return Err(Error::SignatureInvalid(
+                "TSA signer key is neither ECDSA P-256/P-384 nor RSA".into(),
+            ))
+        }
+    }
     let scheme = algorithm
         .resolve_signing_scheme(hash)
         .map_err(|e| Error::SignatureInvalid(e.to_string()))?;
@@ -1066,5 +1094,53 @@ mod tests {
 
         // Verify that the nonce is correctly extracted
         assert!(tst_info.nonce.is_some());
+    }
+
+    // A token from DigiCert's public authority (http://timestamp.digicert.com), RSA 4096 with
+    // PKCS#1 v1.5 and the SignerInfo's signature algorithm `rsaEncryption`, as most public and
+    // commercial authorities sign. The chain is its responder certificate, its CA, then the
+    // self-signed DigiCert Trusted Root G4 (the token itself embeds a cross-signed one).
+    const DIGICERT_RSA_TOKEN: &str = include_str!("../test_data/timestamps/digicert_rsa_token.b64");
+    const DIGICERT_RSA_CHAIN: &[u8] =
+        include_bytes!("../test_data/timestamps/digicert_rsa_chain.pem");
+    const RSA_PAYLOAD: &[u8] = include_bytes!("../test_data/timestamps/rsa_payload.txt");
+
+    fn digicert_authority() -> TsaAuthority {
+        use rustls_pki_types::pem::PemObject;
+        use sigstore_types::DerCertificate;
+        let certs: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(DIGICERT_RSA_CHAIN)
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+        let der = |c: &CertificateDer<'_>| DerCertificate::from_bytes(c.as_ref());
+        TsaAuthority::new(der(&certs[0]), vec![der(&certs[1])], der(&certs[2]), None)
+    }
+
+    #[test]
+    fn test_verify_rsa_pkcs1_timestamp() {
+        let token =
+            TimestampToken::from_bytes(&STANDARD.decode(DIGICERT_RSA_TOKEN.trim()).unwrap());
+        let time = verify_timestamp_for_authority(
+            &token,
+            &SignatureBytes::from_bytes(RSA_PAYLOAD),
+            &digicert_authority(),
+        )
+        .expect("an RSA PKCS#1 v1.5 timestamp from a pinned signer should verify");
+        assert_eq!(time.to_string(), "2026-12-29T18:19:14Z");
+    }
+
+    #[test]
+    fn test_verify_rsa_timestamp_rejects_other_payload() {
+        let token =
+            TimestampToken::from_bytes(&STANDARD.decode(DIGICERT_RSA_TOKEN.trim()).unwrap());
+        let result = verify_timestamp_for_authority(
+            &token,
+            &SignatureBytes::from_bytes(b"another payload"),
+            &digicert_authority(),
+        );
+        assert!(
+            result.is_err(),
+            "a timestamp over other data must not verify"
+        );
     }
 }
