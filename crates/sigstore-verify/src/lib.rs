@@ -48,5 +48,5 @@ pub use error::{
 pub use sigstore_crypto::SubjectAltName;
 pub use verify::{
     verify, CertificatePolicy, IdentityMatcher, Policy, PublicKeyVerificationPolicy,
-    VerificationPolicy, VerificationResult, Verifier,
+    TransparencyEvidence, VerificationPolicy, VerificationResult, Verifier,
 };

@@ -8,7 +8,9 @@ use sigstore_types::{
 };
 use sigstore_verify::bundle::{validate_bundle, validate_bundle_with_options, ValidationOptions};
 use sigstore_verify::types::Bundle;
-use sigstore_verify::{verify, PublicKeyVerificationPolicy, VerificationPolicy, Verifier};
+use sigstore_verify::{
+    verify, PublicKeyVerificationPolicy, TransparencyEvidence, VerificationPolicy, Verifier,
+};
 use x509_cert::der::Decode;
 
 /// Extract the expected artifact digest from a bundle
@@ -1317,6 +1319,66 @@ async fn invalid_certificate_does_not_consume_readers() {
 }
 
 #[test]
+fn legacy_promise_is_distinct_from_proven_inclusion() {
+    let bundle = Bundle::from_json(DSSE_BUNDLE).unwrap();
+    let sigstore_types::SignatureContent::DsseEnvelope(env) = &bundle.content else {
+        unreachable!()
+    };
+    let statement: sigstore_types::Statement =
+        serde_json::from_slice(env.payload.as_bytes()).unwrap();
+    let digest = statement.subject[0].digest.sha512.unwrap();
+    let artifact =
+        ArtifactDigest::new(HashAlgorithm::Sha2512, digest.as_bytes().as_slice()).unwrap();
+    let verifier = Verifier::new(&production_root()).unwrap();
+    let policy = VerificationPolicy::any_identity();
+    let result = verifier.verify(artifact.clone(), &bundle, &policy).unwrap();
+    assert_eq!(
+        result.transparency_evidence(),
+        &[TransparencyEvidence::InclusionPromise]
+    );
+    assert!(!result.tlog_verified());
+    assert!(result.integrated_time().is_some());
+    assert!(matches!(
+        verifier.verify(artifact, &bundle, &policy.require_inclusion_proof()),
+        Err(sigstore_verify::Error::Bundle(
+            sigstore_verify::bundle::Error::MissingInclusionProof(_)
+        ))
+    ));
+}
+
+#[test]
+fn managed_key_reports_each_entry_and_can_require_proofs_for_all() {
+    let mut bundle = Bundle::from_json(MANAGED_KEY_BUNDLE).unwrap();
+    let entries = &mut bundle.verification_material.tlog_entries;
+    let mut second = entries[0].clone();
+    second.inclusion_proof = None;
+    entries.push(second);
+    let verifier = Verifier::new(&production_root()).unwrap();
+    let policy = PublicKeyVerificationPolicy::new(managed_key_public_key());
+    let result = verifier
+        .verify(MANAGED_KEY_ARTIFACT, &bundle, &policy)
+        .unwrap();
+    assert_eq!(
+        result.transparency_evidence(),
+        &[
+            TransparencyEvidence::InclusionProofAndPromise,
+            TransparencyEvidence::InclusionPromise
+        ]
+    );
+    assert!(!result.tlog_verified());
+    assert!(matches!(
+        verifier.verify(
+            MANAGED_KEY_ARTIFACT,
+            &bundle,
+            &policy.require_inclusion_proof()
+        ),
+        Err(sigstore_verify::Error::Bundle(
+            sigstore_verify::bundle::Error::MissingInclusionProof(_)
+        ))
+    ));
+}
+
+#[test]
 fn inclusion_proof_alone_does_not_authenticate_integrated_time() {
     let mut bundle = Bundle::from_json(COSIGN_V3_BLOB_BUNDLE).unwrap();
     let entry = &mut bundle.verification_material.tlog_entries[0];
@@ -1333,6 +1395,10 @@ fn inclusion_proof_alone_does_not_authenticate_integrated_time() {
     .unwrap();
     assert_eq!(result.integrated_time(), None);
     assert_eq!(result.verified_timestamps().len(), 1);
+    assert_eq!(
+        result.transparency_evidence(),
+        &[TransparencyEvidence::InclusionProof]
+    );
     assert!(result.tlog_verified());
 }
 
@@ -1390,6 +1456,7 @@ fn verification_results_report_only_checked_evidence() {
         assert_eq!(result.certificate_verified(), chain);
         assert_eq!(result.sct_verified(), sct);
         assert_eq!(result.tlog_verified(), tlog);
+        assert_eq!(result.transparency_evidence().is_empty(), !tlog);
         assert_eq!(result.integrated_time().is_some(), tlog);
         assert!(!result.identity_policy_checked());
         assert_eq!(result.verified_timestamps().len(), 2);
