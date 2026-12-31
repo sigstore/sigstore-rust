@@ -244,11 +244,17 @@ impl SigningServices {
         signing_config: &TufSigningConfig,
         force_rekor_version: Option<RekorApiVersion>,
     ) -> Result<Self> {
+        let eligible =
+            signing_config.eligible_services(force_rekor_version.map(RekorApiVersion::major));
         let requires_log = signing_config.rekor_tlog_config.is_some()
             || !signing_config.rekor_tlog_urls.is_empty()
             || force_rekor_version.is_some();
         let rekor = if requires_log {
-            Some(Self::select_rekor(signing_config, force_rekor_version)?)
+            Some(Self::select_rekor(
+                signing_config,
+                &eligible.rekor,
+                force_rekor_version,
+            )?)
         } else {
             None
         };
@@ -257,20 +263,22 @@ impl SigningServices {
         check_single_service_requirement(
             Service::Tsa,
             signing_config.tsa_config.as_ref(),
-            &signing_config.eligible_tsa_urls(),
+            &eligible.tsa,
         )?;
 
-        let fulcio_url = signing_config
-            .fulcio_url()
+        let fulcio_url = eligible
+            .fulcio
+            .first()
             .map(|e| e.url.clone())
             .ok_or(ConfigError::MissingService(Service::Fulcio))?;
         let tsa_url = Some(
-            signing_config
-                .tsa_url()
+            eligible
+                .tsa
+                .first()
                 .map(|e| e.url.clone())
                 .ok_or(ConfigError::MissingService(Service::Tsa))?,
         );
-        let oidc_url = signing_config.oidc_url().map(|e| e.url.clone());
+        let oidc_url = eligible.oidc.first().map(|e| e.url.clone());
 
         let services = Self {
             fulcio_url,
@@ -286,19 +294,23 @@ impl SigningServices {
     /// The Rekor log of `signing_config` to submit to.
     fn select_rekor(
         signing_config: &TufSigningConfig,
+        eligible: &[&sigstore_trust_root::ServiceEndpoint],
         force_rekor_version: Option<RekorApiVersion>,
     ) -> Result<RekorService> {
-        let force_major = force_rekor_version.map(RekorApiVersion::major);
-
         // This signer submits to one Rekor. Reject a requirement it cannot
         // satisfy before discarding the TUF service-selection metadata.
+        // ALL applies to the highest compatible API version only.
+        let preferred = eligible.first();
+        let same_version = eligible.partition_point(|candidate| {
+            preferred.is_some_and(|first| candidate.major_api_version == first.major_api_version)
+        });
         check_single_service_requirement(
             Service::Rekor,
             signing_config.rekor_tlog_config.as_ref(),
-            &signing_config.eligible_rekor_urls(force_major),
+            &eligible[..same_version],
         )?;
 
-        if let Some(rekor) = signing_config.rekor_url(force_major) {
+        if let Some(rekor) = preferred {
             let version = RekorApiVersion::from_major(rekor.major_api_version).ok_or(
                 ConfigError::UnsupportedRekorVersion(rekor.major_api_version),
             )?;
@@ -1293,6 +1305,54 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    #[test]
+    fn all_only_counts_operators_at_the_highest_compatible_version() {
+        let mut config = TufSigningConfig::from_json(SIGSTORE_PRODUCTION_SIGNING_CONFIG).unwrap();
+        config
+            .rekor_tlog_config
+            .get_or_insert_with(Default::default)
+            .selector = ServiceSelector::All;
+        let mut v2 = config.rekor_tlog_urls[0].clone();
+        v2.major_api_version = 2;
+        v2.operator = Some("new.example".into());
+        config.rekor_tlog_urls.push(v2);
+        let services = SigningServices::from_signing_config(&config).unwrap();
+        assert_eq!(services.rekor_api_version(), Some(RekorApiVersion::V2));
+    }
+
+    #[test]
+    fn service_rotation_is_independent_of_endpoint_order() {
+        let mut config = TufSigningConfig::from_json(SIGSTORE_PRODUCTION_SIGNING_CONFIG).unwrap();
+        for urls in [
+            &mut config.ca_urls,
+            &mut config.oidc_urls,
+            &mut config.rekor_tlog_urls,
+            &mut config.tsa_urls,
+        ] {
+            let mut current = urls[0].clone();
+            current.valid_for.start = "2025-08-01T00:00:00Z".parse().unwrap();
+            current.url.push_str("/current");
+            urls[0].valid_for.start = "2024-01-01T00:00:00Z".parse().unwrap();
+            urls.truncate(1);
+            urls.push(current);
+        }
+        for _ in 0..2 {
+            let services = SigningServices::from_signing_config(&config).unwrap();
+            for url in [
+                services.fulcio_url(),
+                services.oidc_url().unwrap(),
+                services.rekor_url().unwrap(),
+                services.tsa_url().unwrap(),
+            ] {
+                assert!(url.ends_with("/current"), "{url}");
+            }
+            config.ca_urls.reverse();
+            config.oidc_urls.reverse();
+            config.rekor_tlog_urls.reverse();
+            config.tsa_urls.reverse();
+        }
     }
 
     #[test]
