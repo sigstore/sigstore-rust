@@ -131,7 +131,7 @@ jobs:
           cargo build --release --package sigstore-conformance
           cargo build --release --example verify_bundle
 
-      - uses: sigstore/sigstore-conformance@21533cde107c734ebc153c3e3a24d75fc9811a36 # v0.0.29
+      - uses: sigstore/sigstore-conformance@63382bb64ff1050926b7d86b859be95f61995938 # v0.0.30
         with:
           entrypoint: ./target/release/conformance
 
